@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.5](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.4...v0.7.5) (2026-11-28)
+
+
+### Bug Fixes
+
+* **sync:** deleteCloud 跨引擎对齐 —— Node 侧真删云端 + 单项排除清旧副本 ([93a461e](https://github.com/huanyu-a/dsh-profile-config-sync/commit/93a461e6c44894d48fe5f82d24b8be8d15446e75))
+
 ## [0.7.4](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.3...v0.7.4) (2026-11-28)
 
 
