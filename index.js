@@ -6122,8 +6122,17 @@ function issueToItem(it) {
   }
 }
 
+/**
+ * 反馈列表：仓库里最新的 50 条 issue（按创建时间倒序），不再按 feedback 标签过滤。
+ *
+ * 为什么去掉 labels=feedback：GitHub 的 labels= 是 AND 过滤，只有插件自己建的单带这个标签；
+ * 用户直接在 GitHub 网页上手工建的（以及无令牌时走浏览器预填、标签没被点上的）一律不带 ——
+ * 于是面板「全部」只剩 1 条，而仓库里明明有 4 条（实测 #7/#8/#9 全被挡掉）。
+ * 反馈面板要回答的是「这个仓库还有哪些问题没解决」，不是「哪些是我用插件提的」。
+ * PR 仍然排除：GitHub 的 issues 接口把 PR 也算作 issue，混进来会让计数和关单动作都出错。
+ */
 async function listIssues(repo, token, state) {
-  const q = `state=${state}&labels=${GH_FEEDBACK_LABEL}&per_page=50&sort=created&direction=desc`
+  const q = `state=${state}&per_page=50&sort=created&direction=desc`
   const r = await ghApi(`/repos/${repo}/issues?${q}`, { token })
   if (!r.ok) throw new Error(`${r.status} ${String((r.json && r.json.message) || '').slice(0, 200) || '调用 GitHub 失败'}`)
   const arr = Array.isArray(r.json) ? r.json : []

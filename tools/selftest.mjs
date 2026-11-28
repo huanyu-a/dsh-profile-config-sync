@@ -1500,6 +1500,25 @@ console.log('== 跨机路径占位符与问题反馈 ==')
     fbBody.counts && typeof fbBody.counts.open === 'number' && typeof fbBody.counts.closed === 'number'
       && typeof fbBody.counts.total === 'number',
     JSON.stringify(fbBody.counts))
+
+  // ── 0.7.3：反馈列表读仓库最新 50 条 issue，不按 feedback 标签过滤 ──
+  // GitHub 的 labels= 是 AND 过滤：只有插件自己建的单带这个标签，用户在网页上手工建的一律不带。
+  // 实测仓库有 4 条 issue（#5 带标签已关、#7/#8/#9 手工建的开着），面板「全部」却只显示 1 条。
+  {
+    const selfHere = join(dirname(fileURLToPath(import.meta.url)), '..')
+    const idxSrc = readFileSync(join(selfHere, 'index.js'), 'utf8')
+    const m = /async function listIssues\(repo, token, state\) \{[\s\S]*?\n\}/.exec(idxSrc)
+    const fn = m ? m[0] : ''
+    check('反馈列表不再按 feedback 标签过滤（网页上手工建的 issue 也要进列表）',
+      Boolean(fn) && !fn.includes('labels=') && fn.includes('per_page=50') && fn.includes('sort=created') && fn.includes('direction=desc'),
+      fn.slice(0, 200))
+    check('反馈列表仍排除 PR（GitHub 的 issues 接口把 PR 也算 issue）',
+      Boolean(fn) && fn.includes('!x.pull_request'), fn.slice(-160))
+    const cliSrc2 = readFileSync(join(selfHere, 'client.js'), 'utf8')
+    check('反馈列表渲染上限与后端一致（50 条，早先只画前 20 条）',
+      cliSrc2.includes('shown.slice(0, 50)') && !cliSrc2.includes('shown.slice(0, 20)'),
+      '渲染上限')
+  }
   check('跨站请求被拒（roots）', await (async () => {
     const r = await call('/config-sync/roots', {
       method: 'POST',

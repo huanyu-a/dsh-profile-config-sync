@@ -3861,7 +3861,8 @@ window.__ModuleLoader__.load({
      * 问题反馈卡：写进仓库的 feedback\ 目录并推到云端，另一台机器拉取后同样能看到。
      * 推送失败不算失败：文件已经留在本机仓库里，下次推送会一起上去。
      */
-    /** 问题反馈：提交即建 GitHub Issue（label feedback），列表读 Issue，点「已解决」就关单。 */
+    /** 问题反馈：提交即建 GitHub Issue（带 label feedback），列表读仓库最新 50 条 Issue（不按标签过滤，
+     *  网页上手工建的也能看到），点「已解决」就关单。 */
     function FeedbackCard() {
       const empty = { connected: false, repo: '', defaultRepo: '', label: 'feedback', items: [], counts: { open: 0, closed: 0, total: 0 }, outbox: [], error: '', ghFile: '', version: '', owner: '', login: '', canClose: false, readAnon: false, note: '', tokenPresent: false, tokenSource: 'none', tokenEnv: '', tokenSaved: false, envCandidates: [] }
       const [st, setSt] = react.useState(empty)
@@ -4246,10 +4247,12 @@ window.__ModuleLoader__.load({
               kw ? h('button', { type: 'button', style: S.btn, onClick: () => setKw('') }, M('清空', 'Clear')) : null,
             ),
             h('div', { style: S.footnote },
-              M(`显示 ${shown.length} / ${filter === 'all' ? total : (filter === 'open' ? open : closed)} 条${kw ? `（关键词「${kw}」）` : ''}；列表最多读 50 条，更早的请点 GitHub 页`,
-                `${shown.length} of ${filter === 'all' ? total : (filter === 'open' ? open : closed)} shown${kw ? ` (keyword "${kw}")` : ''}; at most 50 read, older ones on the GitHub page`)),
+              M(`显示 ${shown.length} / ${filter === 'all' ? total : (filter === 'open' ? open : closed)} 条${kw ? `（关键词「${kw}」）` : ''}；读仓库最新 50 条 Issue（含网页上手工建的），更早的请点 GitHub 页`,
+                `${shown.length} of ${filter === 'all' ? total : (filter === 'open' ? open : closed)} shown${kw ? ` (keyword "${kw}")` : ''}; reads the repo's latest 50 issues (including ones filed on the web), older ones on the GitHub page`)),
             shown.length
-              ? shown.slice(0, 20).map((it) => h('div', { key: it.number, style: S.kvRow },
+              // 与后端 per_page=50 对齐：早先这里只渲染前 20 条，于是「全部 4」却只看到 1 条时
+              // 用户以为列表没读全。现在读多少显示多少（最多 50）。
+              ? shown.slice(0, 50).map((it) => h('div', { key: it.number, style: S.kvRow },
                 h('div', { style: { ...S.kvKey, width: '42px', minWidth: '42px' } }, `#${it.number}`),
                 h('div', { style: S.kvVal },
                   h('a', {
