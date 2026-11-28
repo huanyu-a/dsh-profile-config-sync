@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.6](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.5...v0.7.6) (2026-11-28)
+
+
+### Bug Fixes
+
+* **auto:** 关掉开关后不再自动推拉 —— 取消真杀守护 + post-exit 动手前重读设置 ([6b60cfa](https://github.com/huanyu-a/dsh-profile-config-sync/commit/6b60cfa5515fbe08ff8e18f62695d8fc4ed6c2aa))
+
 ## [0.7.5](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.4...v0.7.5) (2026-11-28)
 
 
