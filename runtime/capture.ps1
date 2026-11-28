@@ -1347,6 +1347,36 @@ function Write-OutsideRootReport {
     try { $txt = [IO.File]::ReadAllText($f.FullName) } catch { continue }
     $rel = $f.FullName.Substring($RepoRoot.Length).TrimStart('\', '/').Replace('\', '/')
     $scope = if ($dataTop -contains ($rel -split '/')[0]) { 'data' } else { 'config' }
+    # 0.7.4：先剥注释再扫。根外路径体检的意义是「换台机器这条路径会死」，
+    # 而注释里的历史沿革（「bundle 从 D:\c\dsh-personal 搬到 %LOCALAPPDATA%」「根去掉已弃用的
+    # C:/project」）不参与任何运行，报出来只是假警报 —— 实测 cordis.patch.yml 报的 4 处全在注释里，
+    # 最后一条还把中文逗号「C:/project，只留」吞进了路径。按扩展名分别处理：
+    #   .yml/.yaml → 行内第一个不在引号里的 # 之后整段丢掉
+    #   .jsonc     → 先 /* */ 再 // 与 #（PowerShell 侧写的 jsonc 两种都有）
+    #   .json      → JSON 没有注释语法，原样扫（真出现 // 就是坏文件，不该在这里兜）
+    $ext = $f.Extension.ToLowerInvariant()
+    if ($ext -eq '.yml' -or $ext -eq '.yaml') {
+      $kept = New-Object System.Text.StringBuilder
+      foreach ($line in ($txt -split "`r?`n")) {
+        $cut = -1
+        $inS = $false
+        $q = [char]0
+        for ($i = 0; $i -lt $line.Length; $i++) {
+          $c = $line[$i]
+          if ($inS) { if ($c -eq $q) { $inS = $false } ; continue }
+          if ($c -eq '"' -or $c -eq "'") { $inS = $true; $q = $c; continue }
+          if ($c -eq '#') { if ($i -eq 0 -or [char]::IsWhiteSpace($line[$i-1])) { $cut = $i; break } }
+        }
+        $piece = if ($cut -ge 0) { $line.Substring(0, $cut) } else { $line }
+        [void]$kept.AppendLine($piece)
+      }
+      $txt = $kept.ToString()
+    } elseif ($ext -eq '.jsonc') {
+      $txt = [regex]::Replace($txt, '/\*[\s\S]*?\*/', ' ')
+      $txt = [regex]::Replace($txt, '(?m)^\s*//.*$', ' ')
+      $txt = [regex]::Replace($txt, '\s//[^"' + "'" + ']*$', ' ')
+      $txt = [regex]::Replace($txt, '(?m)^\s*#.*$', ' ')
+    }
     foreach ($m in [regex]::Matches($txt, '[A-Za-z]:[\\/][^"\s,;:}{\[\]]+')) {
       $raw = $m.Value
       $p = $raw.Replace('\', '/')

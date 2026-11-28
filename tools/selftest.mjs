@@ -1309,6 +1309,18 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
     && /config-sync-absolute-paths\.json/.test(cap)
     && /Write-OutsideRootReport/.test(cap.split('function Write-OutsideRootReport')[1] || ''),
     'capture 没有根外路径体检：换机器拉取才发现路径是死的')
+  // 0.7.4：体检先剥注释再扫 —— 注释里的历史沿革不是死路径，报出来只是假警报。
+  // 实测：Windows 那份 cordis.patch.yml 报的 4 处全在 # 注释里（「bundle 从 D:\c\dsh-personal 搬到
+  // %LOCALAPPDATA%」），最后一条还把中文逗号「C:/project，只留」吞进了路径。
+  check('根外路径体检先剥注释：YAML 按扩展名剥、引号内的 # 不当注释',
+    /\$ext = \$f\.Extension\.ToLowerInvariant\(\)/.test(cap)
+    && /inS = \$false/.test(cap) && /\$q = \[char\]0/.test(cap)
+    && /IsWhiteSpace\(\$line\[\$i-1\]\)/.test(cap)
+    && cap.includes("'.jsonc'") && cap.includes("[regex]::Replace($txt, '/\\*"),
+    '注释没剥干净：注释里的历史路径还会被当成待确认项')
+  check('根外路径体检不误剥生效配置（JSON 无注释语法，只剥 .yml/.yaml/.jsonc）',
+    /\$ext -eq '\.yml' -or \$ext -eq '\.yaml'/.test(cap) && /elseif \(\$ext -eq '\.jsonc'\)/.test(cap),
+    '剥注释的开关条件不对')
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)
     && /config-sync-overwrite\.json/.test(app)
