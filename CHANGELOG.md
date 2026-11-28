@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.3](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.2...v0.7.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* **feedback:** 反馈列表读仓库最新 50 条 issue，不再按 feedback 标签过滤 ([c077f75](https://github.com/huanyu-a/dsh-profile-config-sync/commit/c077f75569baff39fbb8316bbe885157b4293100))
+
 ## [0.7.2](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.1...v0.7.2) (2026-11-28)
 
 
