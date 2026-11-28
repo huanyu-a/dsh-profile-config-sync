@@ -409,6 +409,30 @@ if (-not (Get-Command Get-GitExe -ErrorAction SilentlyContinue)) {
 Log ("开始：mode={0} watchPid={1}" -f $Mode, $WatchPid)
 Log ("仓库：{0}" -f $RepoRoot)
 
+# ---------- 动手前重读开关（第二道闸）----------
+# 为什么必须在这里再判一次：本脚本是 detached 进程，排队时开关是开的，但用户可能在
+# DSH 退出之前把它关掉。宿主那边 cancelWatcher 会尽力杀进程，可跨平台 kill 不保证成功
+# （explorer 中转、权限、进程已改组）——所以脚本自己也要看一眼设置，关了就放弃。
+# 实测缺陷：Windows 上关掉「退出时自动推送」后重启，仍然自动推了一次。
+if ($Mode -eq 'push' -or $Mode -eq 'pull') {
+  $switchOn = $true
+  try {
+    $sf = Join-Path $DshHome 'dsh-config-sync.json'
+    if (Test-Path -LiteralPath $sf) {
+      $st = Get-Content -LiteralPath $sf -Raw -Encoding UTF8 | ConvertFrom-Json
+      $key = if ($Mode -eq 'push') { 'autoPush' } else { 'autoPull' }
+      # 只有显式 false 才算关；字段缺失按默认关处理（与 readSettings 的 raw.autoPush === true 一致）
+      $val = $null
+      if ($st -and $st.PSObject.Properties[$key]) { $val = $st.$key }
+      $switchOn = ($val -eq $true)
+    } else { $switchOn = $false }
+  } catch { $switchOn = $false }
+  if (-not $switchOn) {
+    Log ("开关已关闭（{0}），放弃本次{1}：排队之后用户改过设置" -f $(if ($Mode -eq 'push') { 'autoPush' } else { 'autoPull' }), $(if ($Mode -eq 'push') { '推送' } else { '拉取' }))
+    Finish 0 '开关已关，未执行'
+  }
+}
+
 # ---------- 等 DSH 退出（只在被直接调用、还带着 pid 时；正常链路由 Phase=wait 干这件事） ----------
 if ($WatchPid -gt 0) {
   Log ("等 DSH 完全退出（pid {0}，最多 {1} 分钟）…关掉客户端窗口就行，同步会自动开始" -f $WatchPid, $MaxWaitMinutes)

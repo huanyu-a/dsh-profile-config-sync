@@ -300,6 +300,23 @@ try {
 
   log(`开始：mode=${mode} watchPid=${watchPid} repo=${repoRoot || '(未配置)'}`)
 
+  // 动手前重读开关（第二道闸）：本进程是 detached 的，排队时开关开着，但用户可能在
+  // DSH 退出之前把它关掉。宿主 cancelWatcher 会尽力杀进程，跨平台 kill 不保证成功 ——
+  // 所以脚本自己也要看一眼设置，关了就放弃。与 post-exit.ps1 同语义。
+  if (mode === 'push' || mode === 'pull') {
+    let switchOn = false
+    try {
+      const st = JSON.parse(readFileSync(join(dshHome, 'dsh-config-sync.json'), 'utf8'))
+      const key = mode === 'push' ? 'autoPush' : 'autoPull'
+      switchOn = st && st[key] === true
+    } catch { switchOn = false }
+    if (!switchOn) {
+      const label = mode === 'push' ? 'autoPush / 推送' : 'autoPull / 拉取'
+      log(`开关已关闭（${label}），放弃本次同步：排队之后用户改过设置`)
+      finish(0, true, '开关已关，未执行', false)
+    }
+  }
+
   const exited = await waitForExit()
   if (!exited) finish(2, false, '等客户端退出超时，本次同步没执行', false)
   // 进程刚退时文件句柄还没释放，留一点余量

@@ -1374,6 +1374,37 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
       check('消费完清空队列文件', !existsSync(join(qHome, 'config-sync-delete-cloud.json')), '队列没删，下轮会重复删云端')
     } finally { rmSync(qHome, { recursive: true, force: true }) }
   }
+
+  // ── 0.7.6：关掉开关就真的不再自动推/拉 ──
+  // 实测缺陷（Windows）：关掉「退出时自动推送」后重启，仍自动推了一次。
+  // 根因：spawnWatcher 用 detached 拉起 post-exit，它只等 DSH pid 消失就动手；
+  // action=cancel 只把 autoState.pending 置 null（内存标记），进程照跑；
+  // post-exit.ps1 全文从不复查 autoPush（读 dsh-config-sync.json 只为取 defaultWorkspace）。
+  {
+    const idx2 = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'index.js'), 'utf8')
+    const pePs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'post-exit.ps1'), 'utf8')
+    const peMjs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'post-exit.mjs'), 'utf8')
+    check('取消是真的取消：杀 watcher 进程 + 删锁，不只是清内存标记',
+      /function cancelWatcher\(dshHome[\s\S]*?process\.kill\(pid\)[\s\S]*?unlinkSync\(lockFile\)/.test(idx2)
+      && /if \(action === 'cancel'\) \{\s*const r = cancelWatcher\(/.test(idx2),
+      'action=cancel 仍只置 null：detached 守护会照跑')
+    check('弱化风险：取消时不会误杀自己的宿主进程',
+      /if \(pid === process\.pid\) continue/.test(idx2),
+      '没排除本进程 pid：可能把宿主自己杀掉')
+    check('关开关时自动撤销对应模式的已排队守护（只撤那一种）',
+      /before\.autoPush && !autoPush\) cancelWatcher\(dshHome, \{ mode: 'push'/.test(idx2)
+      && /before\.autoPull && !autoPull\) cancelWatcher\(dshHome, \{ mode: 'pull'/.test(idx2),
+      '保存设置时不撤队列：关了开关仍会推')
+    check('post-exit.ps1 动手前重读开关（第二道闸，跨平台 kill 失败时兜底）',
+      /开关已关闭/.test(pePs) && /\$switchOn = \(\$val -eq \$true\)/.test(pePs),
+      'PS 版不复查 autoPush：排队后改设置无效')
+    check('post-exit.mjs 同样重读开关（Mac / Linux 走这条）',
+      /开关已关闭/.test(peMjs) && /st\[key\] === true/.test(peMjs),
+      'Node 版不复查开关')
+    check('两道闸语义一致：字段缺失按「关」处理（与 readSettings 的 === true 对齐）',
+      /if \(\$st -and \$st\.PSObject\.Properties\[\$key\]\)/.test(pePs) && /switchOn = st && st\[key\] === true/.test(peMjs),
+      '字段缺失时一端放行一端拦截，两台行为不一致')
+  }
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)
     && /config-sync-overwrite\.json/.test(app)

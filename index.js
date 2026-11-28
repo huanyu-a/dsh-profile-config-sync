@@ -2517,6 +2517,43 @@ function isProcessAlive(pid) {
   if (!pid) return false
   try { process.kill(pid, 0); return true } catch { return false }
 }
+
+/**
+ * 取消已排队的「退出后同步」守护。
+ *
+ * 为什么必须真杀进程：spawnWatcher 用 detached 拉起 post-exit，它只等 DSH 的 pid 消失就动手。
+ * 早先 action=cancel 只把 autoState.pending 置 null —— 内存标记清了，那个外部进程还在等，
+ * 于是「面板关掉自动推送 → 关闭客户端」照样推了一次（实测 Windows：关开关后重启仍自动推送）。
+ * 现在三件事一起做：杀 watcher、删锁文件、清内存标记。
+ *
+ * 杀不掉也不算失败：post-exit 自己在动手前会重读开关（第二道闸），双保险。
+ */
+function cancelWatcher(dshHome, { mode = '', reason = '' } = {}) {
+  const lockFile = join(dshHome, 'auto-sync.lock')
+  let killed = 0
+  const pids = new Set()
+  const pendingPid = Number(autoState.pending && autoState.pending.watcherPid) || 0
+  if (pendingPid > 0) pids.add(pendingPid)
+  try {
+    if (isFile(lockFile)) {
+      const lockText = readFileSync(lockFile, 'utf8')
+      const lockPid = Number((lockText.match(/"pid"\s*:\s*(\d+)/) || [])[1]) || 0
+      const lockMode = String((lockText.match(/"mode"\s*:\s*"([^"]*)"/) || [])[1] || '')
+      // 指定了 mode 就只取消那一种：关掉 autoPush 不该顺手把已排队的 pull 也撤了
+      if (lockPid > 0 && (!mode || !lockMode || lockMode === mode)) pids.add(lockPid)
+    }
+  } catch { /* 锁读不出来就只按内存里的 pid 处理 */ }
+  for (const pid of pids) {
+    // watcher 是 DSH 自己 spawn 的兄弟进程；pid 等于本进程时说明记的是宿主 pid，不能杀自己
+    if (pid === process.pid) continue
+    if (!isProcessAlive(pid)) continue
+    try { process.kill(pid); killed++ } catch { /* 权限/已退出：交给 post-exit 的自检兜底 */ }
+  }
+  try { unlinkSync(lockFile) } catch { /* 没有锁文件也算干净 */ }
+  autoState.pending = null
+  if (killed || reason) logLaunch(dshHome, `已取消退出后同步${mode ? `（${mode}）` : ''}：终止 ${killed} 个守护${reason ? ` —— ${reason}` : ''}`)
+  return { ok: true, killed }
+}
 const STATE_NAME = 'config-sync-state.json'
 
 /**
@@ -3085,6 +3122,11 @@ async function handleSettings(req, res, config) {
       defaultWorkspace: before.defaultWorkspace !== defaultWorkspace,
       cacheGuard: before.cacheGuard !== cacheGuard,
     }
+    // 关掉开关就撤掉已排队的守护：post-exit 是 detached 进程，只等 DSH 退出就动手，
+    // 不撤的话「关了自动推送 → 关闭客户端」照样推一次（实测 Windows）。
+    // 只撤对应那一种：关 autoPush 不该把已排队的 pull 也撤了。
+    if (before.autoPush && !autoPush) cancelWatcher(dshHome, { mode: 'push', reason: '已关闭「退出时自动推送」' })
+    if (before.autoPull && !autoPull) cancelWatcher(dshHome, { mode: 'pull', reason: '已关闭「启动时自动拉取」' })
     let gitSet = null
     if (repo && isDir(join(repo, '.git')) && remoteUrl) {
       const current = await git(repo, ['remote', 'get-url', 'origin'])
@@ -4978,8 +5020,8 @@ async function handleAuto(req, res, config) {
     }
 
     if (action === 'cancel') {
-      autoState.pending = null
-      sendJson(res, 200, { ok: true, action, pending: null })
+      const r = cancelWatcher(dshHome, { reason: '用户点了取消' })
+      sendJson(res, 200, { ok: true, action, pending: null, killed: r.killed })
       return
     }
 
