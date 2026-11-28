@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.1...v0.7.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **workspace:** 登记表双入口守护 + dry-run 计划 —— storages/workspace.json 的两个写入口共用 mergeWorkspaceRegistryDoc ([fc82fde](https://github.com/huanyu-a/dsh-profile-config-sync/commit/fc82fde683a9946cd638c964504e517fd0f478c2))
+
 ## [0.7.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.0...v0.7.1) (2026-11-28)
 
 
