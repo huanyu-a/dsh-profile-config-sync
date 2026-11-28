@@ -1266,6 +1266,126 @@ function backupBeforeWrite(src, dst, dshHome, errorsRef) {
   }
 }
 
+/**
+ * 把云端工作区并进本机登记表，返回一份 **DSH 存储层认得**的文档。
+ *
+ * 为什么必须是共用函数：`storages/workspace.json` 有两个写入口 —— workspace 组的合并路径，
+ * 以及 settings 组里 `dsh-workspaces.json` 那份整份快照（settings-sources.mjs 把它映射到同一个文件）。
+ * 早先只有前者做了保护，后者在 workspace 组关闭时会裸 pull() 覆盖：既可能写出缺 unit 头的文档
+ * （DSH 抛 malformed-medium，工作区与会话全读不出来），也会把本机自建的工作区顶掉。
+ *
+ * @param {{localReg: object|null, cloudList: Array<object>, cloudGlobal?: object, roots: object,
+ *          foreign: boolean, dshHome: string}} args
+ * @returns {{doc: object, added: string[], notes: string[]}}
+ */
+function mergeWorkspaceRegistryDoc({ localReg, cloudList, cloudGlobal = {}, roots, foreign = false, dshHome }) {
+  const notes = []
+  const localIds0 = new Set(Object.keys((localReg && localReg.tables && localReg.tables.workspaces) || {}))
+  const cloudMissing = (Array.isArray(cloudList) ? cloudList : []).filter((w) => w && w.id && !localIds0.has(w.id))
+  let wsCtx = null
+  if (foreign) {
+    const cfg = readPortConfig(dshHome)
+    wsCtx = portContext({
+      userHome: typeof roots.userHome === 'string' && roots.userHome ? roots.userHome : homedir(),
+      roots, localWorkspaces: [],
+      portConfig: cfg,
+    })
+  }
+          // 本机没有登记表时**不能**自造一个 { version: 1 } 文档：DSH 的存储层读这个文件时校验
+          //   document.unit.name === 'workspace' && typeof document.unit.version === 'number'
+          // 缺 unit 段直接抛 StorageError('malformed-medium')，症状是整个工作区列表和会话全读不出来。
+          // Windows 版 apply.ps1 一直是补 [ordered]@{ name='workspace'; version=2 }，这里对齐。
+          const freshGlobal = { initialized: true, defaultWorkspaceId: '', workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] }
+          const base = localReg && typeof localReg === 'object' && !Array.isArray(localReg)
+            ? localReg
+            : { unit: { name: 'workspace', version: 2 }, global: freshGlobal, tables: { workspaces: {} } }
+          if (!base.unit || typeof base.unit !== 'object' || base.unit.name !== 'workspace') {
+            base.unit = { name: 'workspace', version: 2 }
+          }
+          base.tables = base.tables && typeof base.tables === 'object' ? base.tables : {}
+          base.tables.workspaces = base.tables.workspaces && typeof base.tables.workspaces === 'object' ? base.tables.workspaces : {}
+          base.global = base.global && typeof base.global === 'object' && !Array.isArray(base.global) ? base.global : freshGlobal
+          // 合并前本机已有的工作区 ID：同路径撞车时优先保留它（DSH 的 defaultWorkspaceId 指着这个 ID）
+          const localIdSet = new Set(Object.keys(base.tables.workspaces))
+          const added = []
+          for (const w of cloudMissing) {
+            let p = expandTokenText(String(w.path || ''), roots)
+            if (wsCtx) {
+              const t = translateWinPath(String(w.path || ''), wsCtx)
+              if (!t) {
+                notes.push(`workspace ${w.id}: 云端路径 ${w.path} 在本机找不到对应目录，未写入登记表`)
+                continue
+              }
+              p = t.to
+              notes.push(`workspace ${w.id}: ${w.path} → ${p}（${t.how}）`)
+            } else {
+              const usable = IS_WIN ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/')
+              if (!usable) {
+                notes.push(`workspace ${w.id}: 云端路径 ${w.path} 在本机不可用，未写入登记表`)
+                continue
+              }
+            }
+            base.tables.workspaces[w.id] = {
+              title: w.title || w.id,
+              path: p,
+              sessionIds: Array.isArray(w.sessionIds) ? w.sessionIds : [],
+              archivedSessionIds: Array.isArray(w.archivedSessionIds) ? w.archivedSessionIds : [],
+              pinnedSessionIds: Array.isArray(w.pinnedSessionIds) ? w.pinnedSessionIds : [],
+              createdAt: w.createdAt || '',
+              updatedAt: w.updatedAt || '',
+            }
+            added.push(w.id)
+          }
+          if (added.length) {
+            base.global = base.global && typeof base.global === 'object' ? base.global : {}
+            // 同一路径只能登记一个工作区：DSH 启动时校验重复 path，一张表里出现两条即整表打不开。
+            // 换机时本机自建的 default-workspace 与云端同名工作区 ID 不同，按 ID 合并必然撞车，
+            // 所以按 path 收敛成一条，其余条目的会话并进保留者（与 apply.ps1 同一套规则）。
+            const pathKey = (v) => String(v || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+            const byPath = new Map()
+            for (const id of Object.keys(base.tables.workspaces)) {
+              const p0 = pathKey(base.tables.workspaces[id] && base.tables.workspaces[id].path)
+              if (!p0) continue
+              if (!byPath.has(p0)) byPath.set(p0, [])
+              byPath.get(p0).push(id)
+            }
+            const dropped = new Set()
+            for (const [, group] of byPath) {
+              if (group.length < 2) continue
+              // 保留哪一个：优先本机原有的 ID（当前机器在用的那个），其次云端给的，最后会话最多的
+              const keep = group.find((id) => localIdSet.has(id))
+                || group.find((id) => (cloudMissing || []).some((w) => w && w.id === id))
+                || group.slice().sort((a, b) => ((base.tables.workspaces[b].sessionIds || []).length - (base.tables.workspaces[a].sessionIds || []).length))[0]
+              const merged2 = base.tables.workspaces[keep] || {}
+              for (const other of group) {
+                if (other === keep) continue
+                const victim = base.tables.workspaces[other] || {}
+                for (const k of ['sessionIds', 'archivedSessionIds', 'pinnedSessionIds']) {
+                  const set = new Set([...(merged2[k] || []), ...(victim[k] || [])])
+                  merged2[k] = [...set].filter(Boolean)
+                }
+                dropped.add(other)
+                delete base.tables.workspaces[other]
+                notes.push(`workspace ${other}: 与 ${keep} 同一路径（${merged2.path || ''}），已合并进 ${keep}`)
+              }
+              base.tables.workspaces[keep] = merged2
+            }
+            // workspaceIds 必须是「实际留在表里的 ID」按本机原顺序 + 新增项（缺这一段 DSH 的
+            // 默认工作区/排序就全丢了）；defaultWorkspaceId 一律以本机为准，悬空才退到云端值。
+            const keptIds = Object.keys(base.tables.workspaces)
+            const prevOrder = Array.isArray(base.global.workspaceIds) ? base.global.workspaceIds : []
+            const nextIds = [...new Set([...prevOrder.filter((id) => keptIds.includes(id) && !dropped.has(id)), ...keptIds.filter((id) => !prevOrder.includes(id))])]
+            base.global.workspaceIds = nextIds
+            base.global.initialized = true
+            const localDefault = String(base.global.defaultWorkspaceId || '')
+            if (!(localDefault && nextIds.includes(localDefault))) {
+              const cloudDefault = String((cloudGlobal && cloudGlobal.defaultWorkspaceId) || '')
+              base.global.defaultWorkspaceId = cloudDefault && nextIds.includes(cloudDefault) ? cloudDefault : (nextIds[0] || '')
+            }
+          }
+  return { doc: base, added, notes }
+}
+
 export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName = 'desktop', dryRun = false } = {}) {
   const local = probeLocal({ dshHome, appRoot, workspaceHome })
   // 用「用户确认过的根」（config-sync-roots.json）：自选目录必须变成 {{ROOT:x}}，
@@ -1455,7 +1575,9 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
   // 工作区登记表：只写一份旁路文件（不覆盖 DSH 自己的 storages/workspace.json）
   if (scopeGroupEnabled(scope, 'workspace')) {
     const regFile = join(repoRoot, 'workspace', 'workspace-registry.json')
-    if (existsSync(regFile) && !dryRun) {
+    // dryRun 也要算计划：早先写成 `&& !dryRun`，于是「只看不动」时整组被跳过、还报成
+    // 「仓库里没有工作区登记表」——面板的确认框据此显示「不会改工作区」，真跑却会改。
+    if (existsSync(regFile)) {
       try {
         const cloud = JSON.parse(readFileSync(regFile, 'utf8'))
         const cloudList = Array.isArray(cloud.workspaces) ? cloud.workspaces : []
@@ -1471,61 +1593,21 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
           const regPath = join(local.dshHome, 'storages', 'workspace.json')
           let localReg = null
           try { localReg = JSON.parse(readFileSync(regPath, 'utf8')) } catch { localReg = null }
-          const base = localReg && typeof localReg === 'object' ? localReg : { version: 1, tables: { workspaces: {} }, global: {} }
-          base.tables = base.tables && typeof base.tables === 'object' ? base.tables : {}
-          base.tables.workspaces = base.tables.workspaces && typeof base.tables.workspaces === 'object' ? base.tables.workspaces : {}
-          const added = []
-          // 跨平台时先把云端路径翻成本机的（按同名工作区 / ~/projects/<leaf> 等找对应物）
-          let wsCtx = null
-          if (foreign.foreign) {
-            const cfg = readPortConfig(local.dshHome)
-            wsCtx = portContext({
-              userHome: typeof roots.userHome === 'string' && roots.userHome ? roots.userHome : homedir(),
-              roots, localWorkspaces: [],
-              portConfig: cfg,
-            })
-          }
-          for (const w of missing) {
-            let p = expandTokenText(String(w.path || ''), roots)
-            if (wsCtx) {
-              const t = translateWinPath(String(w.path || ''), wsCtx)
-              if (!t) {
-                skippedByScope.push(`workspace ${w.id}: 云端路径 ${w.path} 在本机找不到对应目录，未写入登记表`)
-                continue
-              }
-              p = t.to
-              skippedByScope.push(`workspace ${w.id}: ${w.path} → ${p}（${t.how}）`)
-            } else {
-              const usable = IS_WIN ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/')
-              if (!usable) {
-                skippedByScope.push(`workspace ${w.id}: 云端路径 ${w.path} 在本机不可用，未写入登记表`)
-                continue
-              }
-            }
-            base.tables.workspaces[w.id] = {
-              title: w.title || w.id,
-              path: p,
-              sessionIds: Array.isArray(w.sessionIds) ? w.sessionIds : [],
-              archivedSessionIds: Array.isArray(w.archivedSessionIds) ? w.archivedSessionIds : [],
-              pinnedSessionIds: Array.isArray(w.pinnedSessionIds) ? w.pinnedSessionIds : [],
-              createdAt: w.createdAt || '',
-              updatedAt: w.updatedAt || '',
-            }
-            added.push(w.id)
-          }
-          if (added.length) {
-            base.global = base.global && typeof base.global === 'object' ? base.global : {}
-            if (!base.global.defaultWorkspaceId && cloud.global && cloud.global.defaultWorkspaceId && added.includes(cloud.global.defaultWorkspaceId)) {
-              base.global.defaultWorkspaceId = cloud.global.defaultWorkspaceId
-            }
-            const merged = JSON.stringify(base, null, 2) + '\n'
+          const mres = mergeWorkspaceRegistryDoc({ localReg, cloudList, cloudGlobal: cloud.global || {}, roots, foreign: foreign.foreign, dshHome: local.dshHome })
+          for (const n of mres.notes) skippedByScope.push(n)
+          if (mres.added.length) {
+            const merged = JSON.stringify(mres.doc, null, 2) + '\n'
             let before = ''
             try { before = readFileSync(regPath, 'utf8') } catch { before = '' }
             if (before !== merged) {
-              backupBeforeWrite(join(repoRoot, 'workspace', 'workspace-registry.json'), regPath, local.dshHome, errors)
-              mkdirSync(dirname(regPath), { recursive: true })
-              writeFileSync(regPath, merged, 'utf8')
-              conflicts.push(`storages/workspace.json（补入 ${added.length} 个工作区）`)
+              if (dryRun) {
+                written.push(`storages/workspace.json（计划并入 ${mres.added.length} 个工作区）`)
+              } else {
+                backupBeforeWrite(join(repoRoot, 'workspace', 'workspace-registry.json'), regPath, local.dshHome, errors)
+                mkdirSync(dirname(regPath), { recursive: true })
+                writeFileSync(regPath, merged, 'utf8')
+                conflicts.push(`storages/workspace.json（补入 ${mres.added.length} 个工作区）`)
+              }
             }
           }
         } catch (e) {
@@ -1533,14 +1615,14 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         }
 
         const sidecar = join(local.dshHome, 'workspace-from-cloud.json')
-        if (cloudList.length) {
+        if (cloudList.length && !dryRun) {
           writeFileSync(sidecar, JSON.stringify({
             note: '云端仓库里的工作区登记表（只读参考；不会覆盖本机 storages/workspace.json）',
             from: 'workspace/workspace-registry.json',
             workspaces: cloudList.map((w) => ({ ...w, path: expandTokenText(String(w.path || ''), roots) })),
           }, null, 2) + '\n', 'utf8')
         }
-        skippedByScope.push(`workspace: 云端登记表 ${cloudList.length} 个工作区，本机缺 ${missing.length} 个（清单写到 ${sidecar}）`)
+        skippedByScope.push(`workspace: 云端登记表 ${cloudList.length} 个工作区，本机缺 ${missing.length} 个${dryRun ? '（dryRun：未写盘）' : `（清单写到 ${sidecar}）`}`)
       } catch (e) {
         errors.push(`workspace: 读云端登记表失败：${(e && e.message) || e}`)
       }
@@ -1607,8 +1689,44 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         }
         continue
       }
-      if (entry.id === 'dsh-workspaces.json' && scopeGroupEnabled(scope, 'workspace')) {
-        skippedByScope.push('settings/dsh-workspaces.json: 由 workspace 组按合并方式还原，跳过整份快照')
+      if (entry.id === 'dsh-workspaces.json') {
+        // settings-sources.mjs 把这个 id 映射到 storages/workspace.json —— 与 workspace 组是**同一个文件**。
+        // ① workspace 组开着：那边已经按合并方式还原过，这里再铺一次等于用整份快照顶掉合并结果；
+        // ② workspace 组关着：**绝不能**裸 pull() 覆盖。整份快照可能缺 unit 头（DSH 存储层抛
+        //    malformed-medium，工作区与会话全读不出来），也会把本机自建的工作区连同 defaultWorkspaceId 一起顶掉。
+        //    改成走同一套合并函数：只补本机没有的、保留本机 ID 与顺序、同路径收敛成一条。
+        if (scopeGroupEnabled(scope, 'workspace')) {
+          skippedByScope.push('settings/dsh-workspaces.json: 由 workspace 组按合并方式还原，跳过整份快照')
+          continue
+        }
+        const pickedWs = pickRepoRel(repoRoot, `settings/${entry.id}`)
+        if (!pickedWs) { skippedByScope.push(`settings/${entry.id}: 仓库里没有`); continue }
+        const wsSrc = join(repoRoot, fromRepoPath(pickedWs.rel))
+        const dstPath = settingsSourcePath(local.dshHome, profileDir, entry)
+        try {
+          const cloudDoc = JSON.parse(readFileSync(wsSrc, 'utf8'))
+          const table = (cloudDoc && cloudDoc.tables && cloudDoc.tables.workspaces) || {}
+          const cloudList = Object.entries(table).map(([id, w]) => ({ id, ...(w || {}) }))
+          let localReg = null
+          try { localReg = JSON.parse(readFileSync(dstPath, 'utf8')) } catch { localReg = null }
+          const mres = mergeWorkspaceRegistryDoc({ localReg, cloudList, cloudGlobal: cloudDoc.global || {}, roots, foreign: foreign.foreign, dshHome: local.dshHome })
+          for (const n of mres.notes) skippedByScope.push(`settings/${entry.id}: ${n}`)
+          if (!mres.added.length) {
+            skippedByScope.push(`settings/${entry.id}: 本机已有全部工作区，未改动登记表（不整份覆盖）`)
+            continue
+          }
+          const merged = JSON.stringify(mres.doc, null, 2) + '\n'
+          let before = ''
+          try { before = readFileSync(dstPath, 'utf8') } catch { before = '' }
+          if (before !== merged && !dryRun) {
+            backupBeforeWrite(wsSrc, dstPath, local.dshHome, errors)
+            mkdirSync(dirname(dstPath), { recursive: true })
+            writeFileSync(dstPath, merged, 'utf8')
+            written.push(`settings/${entry.id}（按 ID 合并，补入 ${mres.added.length} 个工作区）`)
+          } else if (before !== merged) written.push(`settings/${entry.id}（按 ID 合并，dryRun）`)
+        } catch (e) {
+          errors.push(`settings/${entry.id}: ${(e && e.message) || e}`)
+        }
         continue
       }
       pull(`settings/${entry.id}`, settingsSourcePath(local.dshHome, profileDir, entry))

@@ -2883,6 +2883,113 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       app.ok === true && merged.tables.workspaces['ws-local'].title === '本机独有'
       && merged.tables.workspaces['ws-1'].path === proj
       && app.skippedByScope.some((x) => x.includes('dsh-workspaces.json') && x.includes('跳过')))
+
+    // ── 0.7.2：登记表必须是 DSH 存储层认得的文档 ──
+    // DSH 的 dsh-storage-json parse() 校验 document.unit.name === descriptor.name &&
+    // typeof document.unit.version === 'number'，缺 unit 段直接抛 malformed-medium ——
+    // 症状是整个工作区列表和会话全读不出来。旧写法在本机没有登记表时自造 { version: 1 }，正好踩中。
+    const wsFresh = join(wsStage, 'fresh')
+    mkdirSync(join(wsFresh, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(wsFresh, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    const freshApp = wsEng.apply({ repoRoot: wsRepo, dshHome: wsFresh, appRoot: '/Applications/DeepSeek Harness.app', workspaceHome: wsStage })
+    const freshReg = JSON.parse(readFileSync(join(wsFresh, 'storages', 'workspace.json'), 'utf8'))
+    check('新机器首次拉取：登记表带 unit:{name:workspace,version:2}（DSH 存储层否则报 malformed-medium）',
+      freshApp.ok === true && freshReg.unit && freshReg.unit.name === 'workspace' && freshReg.unit.version === 2,
+      JSON.stringify(freshReg.unit))
+    const freshIds = Object.keys(freshReg.tables.workspaces)
+    check('新机器首次拉取：global.workspaceIds 与表内条目一致、defaultWorkspaceId 不悬空',
+      Array.isArray(freshReg.global.workspaceIds) && freshReg.global.workspaceIds.length === freshIds.length
+      && freshReg.global.workspaceIds.every((id) => freshIds.includes(id))
+      && !!freshReg.tables.workspaces[freshReg.global.defaultWorkspaceId]
+      && freshReg.global.initialized === true,
+      JSON.stringify(freshReg.global).slice(0, 160))
+    check('新机器首次拉取：同一路径不会登记两条（DSH 启动校验重复 path 会让整表打不开）',
+      (() => {
+        const ps = freshIds.map((id) => String(freshReg.tables.workspaces[id].path || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase())
+        return ps.length === new Set(ps).size
+      })(), freshIds.join(','))
+
+    // 本机已有 unit 头 + workspaceIds 顺序：合并不能把它们弄丢
+    const wsKeep = join(wsStage, 'keep')
+    mkdirSync(join(wsKeep, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(wsKeep, 'storages'), { recursive: true })
+    writeFileSync(join(wsKeep, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    writeFileSync(join(wsKeep, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, defaultWorkspaceId: 'ws-mine', workspaceIds: ['ws-mine'], archivedSessionIds: [], pinnedSessionIds: [] },
+      tables: { workspaces: { 'ws-mine': { title: '本机默认', path: join(wsStage, 'mine'), sessionIds: ['ms1'] } } },
+    }))
+    const keepApp = wsEng.apply({ repoRoot: wsRepo, dshHome: wsKeep, appRoot: '/Applications/DeepSeek Harness.app', workspaceHome: wsStage })
+    const keepReg = JSON.parse(readFileSync(join(wsKeep, 'storages', 'workspace.json'), 'utf8'))
+    check('合并保留本机 unit 头与 defaultWorkspaceId，且本机 ID 排在 workspaceIds 首位',
+      keepApp.ok === true && keepReg.unit.version === 2
+      && keepReg.global.defaultWorkspaceId === 'ws-mine'
+      && keepReg.global.workspaceIds[0] === 'ws-mine'
+      && keepReg.global.workspaceIds.length === Object.keys(keepReg.tables.workspaces).length,
+      JSON.stringify(keepReg.global.workspaceIds))
+
+    // 同路径撞车：本机自建的同名工作区 ID 与云端不同 → 必须收敛成一条并保留本机 ID
+    const wsDup = join(wsStage, 'dup')
+    mkdirSync(join(wsDup, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(wsDup, 'storages'), { recursive: true })
+    writeFileSync(join(wsDup, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    writeFileSync(join(wsDup, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, defaultWorkspaceId: 'ws-dup-local', workspaceIds: ['ws-dup-local'] },
+      tables: { workspaces: { 'ws-dup-local': { title: '我的项目', path: proj, sessionIds: ['local-sess'] } } },
+    }))
+    const dupApp = wsEng.apply({ repoRoot: wsRepo, dshHome: wsDup, appRoot: '/Applications/DeepSeek Harness.app', workspaceHome: wsStage })
+    const dupReg = JSON.parse(readFileSync(join(wsDup, 'storages', 'workspace.json'), 'utf8'))
+    const dupPaths = Object.values(dupReg.tables.workspaces).map((w) => String(w.path))
+    check('同路径撞车：收敛成一条、保留本机 ID、两边会话都并进保留者',
+      dupApp.ok === true && dupPaths.filter((p) => p === proj).length === 1
+      && !!dupReg.tables.workspaces['ws-dup-local']
+      && !dupReg.tables.workspaces['ws-1']
+      && (dupReg.tables.workspaces['ws-dup-local'].sessionIds || []).includes('local-sess')
+      && (dupReg.tables.workspaces['ws-dup-local'].sessionIds || []).includes('s1')
+      && dupReg.global.defaultWorkspaceId === 'ws-dup-local',
+      JSON.stringify(Object.keys(dupReg.tables.workspaces)))
+
+    // ── settings 组的第二个写入口：workspace 组关着时也不许整份覆盖登记表 ──
+    // settings-sources.mjs 把 dsh-workspaces.json 映射到 storages/workspace.json，与 workspace 组同一个文件。
+    // 旧实现在 workspace 组关闭时裸 pull() 覆盖：缺 unit 头 → DSH malformed-medium；本机自建工作区被顶掉。
+    const wsOff = join(wsStage, 'off')
+    mkdirSync(join(wsOff, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(wsOff, 'storages'), { recursive: true })
+    writeFileSync(join(wsOff, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    writeFileSync(join(wsOff, 'config-sync-scope.json'), JSON.stringify({ groups: { workspace: { enabled: false } } }))
+    writeFileSync(join(wsOff, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 2 },
+      global: { initialized: true, defaultWorkspaceId: 'ws-off-mine', workspaceIds: ['ws-off-mine'], archivedSessionIds: [], pinnedSessionIds: [] },
+      tables: { workspaces: { 'ws-off-mine': { title: '本机的', path: join(wsStage, 'offmine'), sessionIds: ['os1'] } } },
+    }))
+    // 云端 settings 快照：故意做成「缺 unit 头的旧格式」+ 一个本机没有的工作区。
+    // 必须写到**本平台分区**：settings 组的 laned 文件优先读 settings/<平台>/，
+    // 写根目录那份会被分区文件盖住（capture 早就写了一份带 ws-1/ws-2 的）。
+    const offLane = join(wsRepo, 'settings', process.platform)
+    mkdirSync(offLane, { recursive: true })
+    writeFileSync(join(offLane, 'dsh-workspaces.json'), JSON.stringify({
+      version: 1,
+      global: { defaultWorkspaceId: 'ws-cloud-only' },
+      tables: { workspaces: { 'ws-cloud-only': { title: '云端独有', path: proj, sessionIds: ['cs1'] } } },
+    }))
+    const offApp = wsEng.apply({ repoRoot: wsRepo, dshHome: wsOff, appRoot: '/Applications/DeepSeek Harness.app', workspaceHome: wsStage })
+    const offReg = JSON.parse(readFileSync(join(wsOff, 'storages', 'workspace.json'), 'utf8'))
+    check('workspace 组关着：settings 快照不再整份覆盖登记表（仍带 unit 头、本机工作区与默认 ID 保留）',
+      offApp.ok === true && offReg.unit && offReg.unit.name === 'workspace' && offReg.unit.version === 2
+      && !!offReg.tables.workspaces['ws-off-mine']
+      && offReg.global.defaultWorkspaceId === 'ws-off-mine'
+      && offReg.global.workspaceIds.includes('ws-off-mine'),
+      JSON.stringify(offReg.global))
+    check('workspace 组关着：云端独有的工作区按合并补入，且 workspaceIds 与表内一致',
+      !!offReg.tables.workspaces['ws-cloud-only']
+      && offReg.global.workspaceIds.length === Object.keys(offReg.tables.workspaces).length
+      && offReg.global.workspaceIds.every((id) => !!offReg.tables.workspaces[id]),
+      JSON.stringify(offReg.global.workspaceIds))
+    check('workspace 组关着：本机已有全部工作区时不改动登记表（幂等）', (() => {
+      const again = wsEng.apply({ repoRoot: wsRepo, dshHome: wsOff, appRoot: '/Applications/DeepSeek Harness.app', workspaceHome: wsStage })
+      return again.ok === true && !again.written.some((x) => x.startsWith('settings/dsh-workspaces.json'))
+    })())
   }
 
   // ── 本地源码插件（local-plugins）+ 最小 zip 读写（0.6.49 起 Node 引擎也做）──
