@@ -22,7 +22,7 @@
 //   - 证书校验不可关闭（Node 的 https 默认校验；要放行请走系统信任库）。
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
@@ -653,6 +653,11 @@ export async function uploadRepo(w, localRepo, { dryRun = false, onProgress = nu
       if (skipReason === 'secret') console.log(`  [!] 安全拦截：跳过含令牌或本机私有凭据的文件 ${rel}（绝不上传）`)
       else if (skipReason === 'profile') console.log(`  [!] 安全拦截：跳过浏览器剖面 / 凭据库文件 ${rel}（含登录态，绝不上传）`)
       else console.log(`  [!] 体积超限：${rel} 超过单文件上限 ${Math.round(MAX_SYNC_FILE_BYTES / 1048576)}MB，未上传（不是安全问题；需要它请用 git 模式）`)
+      // 与 PS 侧 sync.ps1 对齐：安全类拦截要把镜像里那份也剔除，否则每轮推送都重新扫到它、
+      // 面板的「待推送」计数永远清不干净。体积超限不删（那不是安全问题，换 git 模式还要用）。
+      if (skipReason === 'secret' || skipReason === 'profile') {
+        try { rmSync(join(localRepo, fromRepoRel(rel)), { force: true }) } catch { /* 删不掉下轮再拦 */ }
+      }
       continue
     }
     // 远端有同名文件：只在内容**真的**相同时跳过。

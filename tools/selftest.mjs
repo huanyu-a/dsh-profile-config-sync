@@ -1321,6 +1321,59 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
   check('根外路径体检不误剥生效配置（JSON 无注释语法，只剥 .yml/.yaml/.jsonc）',
     /\$ext -eq '\.yml' -or \$ext -eq '\.yaml'/.test(cap) && /elseif \(\$ext -eq '\.jsonc'\)/.test(cap),
     '剥注释的开关条件不对')
+
+  // ── 0.7.5：deleteCloud 在 Node 侧必须真删云端（与 PowerShell 同语义）──
+  // 实测缺陷：skipScopedGroup 只 clearDir 本地镜像、不入队；Node 推送路径也没有消费队列的地方。
+  // 于是同一个 deleteCloud:true，PS 真删云端、Node 云端一个字节不动 —— Mac 上那份 18KB
+  // 工作区快照一直活着。另一条同源：gatedItem('settings', id) 命中后只 push 一句 skipped 就 continue，
+  // 镜像旧副本留着，而 uploadRepo 传整个镜像目录 → 被排除的文件照样被推上去。
+  {
+    const engSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs'), 'utf8')
+    const wdSrc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'webdav.mjs'), 'utf8')
+    check('deleteCloud 队列与 PS 同名同形（config-sync-delete-cloud.json / prefixes）',
+      engSrc.includes("const DELETE_CLOUD_QUEUE = 'config-sync-delete-cloud.json'")
+      && engSrc.includes('{ prefixes: q.prefixes }'),
+      '队列文件名或形状与 PS 不一致，两台无法互通')
+    check('整组跳过时入队（不只是清镜像）',
+      /function skipScopedGroup[\s\S]*?queueCloudDelete\(dshHome, rel\)[\s\S]*?clearDir/.test(engSrc),
+      'skipScopedGroup 没入队：云端副本不会被删')
+    check('单项排除时删镜像那一份并入队（settings/prompt/storages-record/plugin-data/extra/local-plugins/workspace）',
+      /function skipScopedItem[\s\S]*?queueCloudDelete[\s\S]*?rmSync/.test(engSrc)
+      && (engSrc.match(/skipScopedItem\(scope/g) || []).length >= 8,
+      '单项排除只报一句 skipped：镜像旧副本仍会被 uploadRepo 传上去')
+    check('分区文件两个位置都入队（Node 写 settings/<平台>/，PS 写 settings/ 根）',
+      engSrc.includes('LANED_SETTINGS.has(entry.id)')
+      && engSrc.includes('[`settings/${PLATFORM_LANE}/${entry.id}`, `settings/${entry.id}`]'),
+      '只入队本平台那份：另一台机器的同名文件仍留在云端')
+    check('推送前消费队列（必须在 uploadRepo 之前，否则刚删的又被传回去）',
+      (() => {
+        const i = engSrc.indexOf('const delQ = readCloudDeleteQueue(dshHome)')
+        const j = engSrc.indexOf('const up = await uploadRepo(w, repoRoot)')
+        return i > 0 && j > i && engSrc.slice(i, j).includes('deletePrefixes(w, delQ.prefixes)') && engSrc.slice(i, j).includes('clearCloudDeleteQueue(dshHome)')
+      })(),
+      '队列消费顺序错或没清空')
+    check('安全拦截的文件同时从镜像剔除（与 sync.ps1 一致，否则每轮重复拦）',
+      /skipReason === 'secret' \|\| skipReason === 'profile'[\s\S]{0,200}rmSync/.test(wdSrc),
+      '只跳过不删镜像：待推送计数永远清不干净')
+
+    // 功能验证：队列读写往返（真落盘，不看源码）
+    const qHome = mkdtempSync(join(tmpdir(), 'cfg-sync-delq-'))
+    try {
+      const engMod = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs')).href)
+      check('空队列读成 {prefixes:[]}（不存在/损坏都不挡推送）',
+        JSON.stringify(engMod.readCloudDeleteQueue(qHome)) === '{"prefixes":[]}',
+        JSON.stringify(engMod.readCloudDeleteQueue(qHome)))
+      writeFileSync(join(qHome, 'config-sync-delete-cloud.json'), '{ broken json', 'utf8')
+      check('损坏的队列文件当空处理', engMod.readCloudDeleteQueue(qHome).prefixes.length === 0, '损坏时抛错会挡住推送')
+      writeFileSync(join(qHome, 'config-sync-delete-cloud.json'), JSON.stringify({ prefixes: ['settings\\dsh-workspaces.json', '/workspace/', 'workspace'] }), 'utf8')
+      const norm = engMod.readCloudDeleteQueue(qHome).prefixes
+      check('队列归一化：反斜杠转正斜杠、去首尾斜杠、去重',
+        norm.length === 2 && norm.includes('settings/dsh-workspaces.json') && norm.includes('workspace'),
+        JSON.stringify(norm))
+      engMod.clearCloudDeleteQueue(qHome)
+      check('消费完清空队列文件', !existsSync(join(qHome, 'config-sync-delete-cloud.json')), '队列没删，下轮会重复删云端')
+    } finally { rmSync(qHome, { recursive: true, force: true }) }
+  }
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)
     && /config-sync-overwrite\.json/.test(app)

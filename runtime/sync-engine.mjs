@@ -31,7 +31,7 @@ import {
 import { buildContract, checkContract, contractPath, contractText, readContract } from './contract.mjs'
 import { listMachines, localMachineInfo, writeMachineInfo } from './machines.mjs'
 import {
-  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud,
+  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, deletePrefixes,
   PRIVATE_KEY_BODY_RE, SSH_KEY_NAME_RE,
 } from './webdav.mjs'
 import { applyConversations, captureConversations, conversationPendingRoots, resolveGuardScript } from './conversations.mjs'
@@ -190,12 +190,74 @@ function scopeItemEnabled(scope, group, item) {
   return !g.excluded.includes(item)
 }
 
-/** 整组被跳过时：只有显式打开 deleteCloud 才删仓库里那份。 */
-function skipScopedGroup(scope, repoRoot, group, skipped) {
+/** 「删除云端副本」队列：与 PowerShell 侧同一个文件名、同一个形状，两台互通。 */
+const DELETE_CLOUD_QUEUE = 'config-sync-delete-cloud.json'
+
+/** 读队列（`{prefixes:[...]}`）。损坏/不存在都当空，不让它挡住推送。 */
+export function readCloudDeleteQueue(dshHome) {
+  const empty = { prefixes: [] }
+  if (!dshHome) return empty
+  try {
+    const obj = JSON.parse(readFileSync(join(dshHome, DELETE_CLOUD_QUEUE), 'utf8'))
+    const list = Array.isArray(obj && obj.prefixes) ? obj.prefixes : []
+    return { prefixes: [...new Set(list.map((x) => String(x || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean))] }
+  } catch { return empty }
+}
+
+/** 入队一条前缀（文件或目录都可以；目录会删掉它下面全部）。 */
+function queueCloudDelete(dshHome, rel) {
+  const norm = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!norm || !dshHome) return
+  const q = readCloudDeleteQueue(dshHome)
+  if (q.prefixes.includes(norm)) return
+  q.prefixes.push(norm)
+  try {
+    mkdirSync(dshHome, { recursive: true })
+    writeFileSync(join(dshHome, DELETE_CLOUD_QUEUE), JSON.stringify({ prefixes: q.prefixes }, null, 2) + '\n', 'utf8')
+  } catch { /* 队列写不进去只影响云端清理，不挡推送 */ }
+}
+
+/** 清空队列（推送把前缀消费完，或用户重置时）。 */
+export function clearCloudDeleteQueue(dshHome) {
+  if (!dshHome) return
+  try { rmSync(join(dshHome, DELETE_CLOUD_QUEUE), { force: true }) } catch { /* 删不掉下次重来 */ }
+}
+
+/**
+ * 整组被跳过时：deleteCloud 打开就删掉仓库里那份，**并把组名入队**。
+ *
+ * 早先这里只 clearDir 本地镜像、不入队 —— 而 Node 侧又没有消费队列的地方，
+ * 于是同一个 `deleteCloud: true` 在 PowerShell 侧真删云端、在 Node 侧云端一个字节不动
+ * （实测：Mac 上开了 deleteCloud，云端那份 18KB 的工作区快照照样活着）。
+ * 现在与 PS 的 Skip-SyncGroup 对齐：镜像清 + 入队，推送前由 deletePrefixes 消费。
+ */
+function skipScopedGroup(scope, repoRoot, group, skipped, dshHome) {
   skipped.push(`${group}: 未勾选同步`)
   if (!scope || scope.deleteCloud !== true) return
-  const target = join(repoRoot, fromRepoPath(group))
-  try { if (existsSync(target)) { clearDir(target); skipped.push(`${group}: 已按「删除云端副本」移除`) } } catch { /* 删不掉不影响其余 */ }
+  const rel = fromRepoPath(group)
+  queueCloudDelete(dshHome, rel)
+  const target = join(repoRoot, rel)
+  try {
+    if (existsSync(target)) { clearDir(target); skipped.push(`${group}: 已按「删除云端副本」移除（镜像 + 云端队列）`) }
+  } catch { /* 删不掉不影响其余 */ }
+}
+
+/**
+ * 单项被排除时：与 PS 的 Skip-SyncItem 同语义 —— 删镜像那一份 + 入队。
+ *
+ * 早先 `gatedItem('settings', id)` 命中后只 push 一句 skipped 就 continue：
+ * 镜像里的旧副本原样留着，而 uploadRepo 传的是整个镜像目录 —— 于是被排除的文件
+ * 照样会被推上去（Mac 上那份 21 个工作区的快照就是这么一直留在仓库里的）。
+ */
+function skipScopedItem(scope, repoRoot, rel, skipped, dshHome) {
+  const norm = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  skipped.push(`${norm}: 未勾选`)
+  if (!scope || scope.deleteCloud !== true || !norm) return
+  queueCloudDelete(dshHome, norm)
+  try {
+    const target = join(repoRoot, norm)
+    if (existsSync(target)) { rmSync(target, { recursive: true, force: true }); skipped.push(`${norm}: 已按「删除云端副本」移除（镜像 + 云端队列）`) }
+  } catch { /* 删不掉不影响其余 */ }
 }
 
 /** 本机路径列表 → 归一化的根集合（capture 用）。 */
@@ -647,7 +709,11 @@ function capturePluginData({ repoRoot, dshHome, cfg, scope, roots }) {
   mkdirSync(dstRoot, { recursive: true })
   const slots = []
   for (const slot of listPluginDataSlots(dshHome, cfg)) {
-    if (!scopeItemEnabled(scope, 'plugin-data', slot.id)) { result.notes.push(`插件数据 ${slot.id}: 未勾选`); continue }
+    if (!scopeItemEnabled(scope, 'plugin-data', slot.id)) {
+      result.notes.push(`插件数据 ${slot.id}: 未勾选`)
+      skipScopedItem(scope, repoRoot, `plugin-data/${slot.id}`, result.notes, dshHome)
+      continue
+    }
     const r = mirrorSlotInto({ srcRoot: slot.src, dstRoot: join(dstRoot, slot.id), cfg, roots, label: `plugin-data/${slot.id}` })
     result.files += r.files
     result.bytes += r.bytes
@@ -680,7 +746,11 @@ function captureExtraPaths({ repoRoot, dshHome, cfg, scope, roots }) {
   if (!paths.length) { result.notes.push('额外路径：没有登记任何路径'); return result }
   mkdirSync(dstRoot, { recursive: true })
   for (const p of paths) {
-    if (!scopeItemEnabled(scope, 'extra', p.id)) { result.notes.push(`额外路径 ${p.id}: 未勾选`); continue }
+    if (!scopeItemEnabled(scope, 'extra', p.id)) {
+      result.notes.push(`额外路径 ${p.id}: 未勾选`)
+      skipScopedItem(scope, repoRoot, `extra/${p.id}`, result.notes, dshHome)
+      continue
+    }
     if (!existsSync(p.src)) { result.notes.push(`额外路径本机不存在，跳过：${p.src}`); continue }
     const isDir = isDir2(p.src)
     const label = `extra/${p.id}`
@@ -781,7 +851,11 @@ function captureLocalPlugins({ repoRoot, profileDir, dshHome, scope }) {
   mkdirSync(dstRoot, { recursive: true })
   const kept = new Set()
   for (const link of links) {
-    if (!scopeItemEnabled(scope, 'local-plugins', link.dirName)) { result.notes.push(`本地插件 ${link.dirName}: 未勾选`); continue }
+    if (!scopeItemEnabled(scope, 'local-plugins', link.dirName)) {
+      result.notes.push(`本地插件 ${link.dirName}: 未勾选`)
+      skipScopedItem(scope, repoRoot, `local-plugins/${link.dirName}.zip`, result.notes, dshHome)
+      continue
+    }
     if (!existsSync(link.abs)) { result.notes.push(`link 目标不存在，跳过：${link.abs}`); continue }
     kept.add(`${link.dirName}.zip`)
     const entries = []
@@ -848,7 +922,12 @@ function captureWorkspaceRegistry({ repoRoot, dshHome, scope, roots }) {
   const usedSlots = new Map()
   for (const [id, w] of Object.entries(table)) {
     if (!w || typeof w !== 'object') continue
-    if (!scopeItemEnabled(scope, 'workspace', id)) { result.notes.push(`工作区 ${id}: 未勾选`); continue }
+    if (!scopeItemEnabled(scope, 'workspace', id)) {
+      result.notes.push(`工作区 ${id}: 未勾选`)
+      const title0 = typeof w.title === 'string' && w.title ? w.title : id
+      skipScopedItem(scope, repoRoot, `workspace/${workspaceSlotName(title0, id)}`, result.notes, dshHome)
+      continue
+    }
     const title = typeof w.title === 'string' && w.title ? w.title : id
     let slot = workspaceSlotName(title, id)
     if (usedSlots.has(slot)) slot = workspaceSlotName(id, id)
@@ -961,12 +1040,20 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 1.2) 插件设置与工作流（14 个插件各自的配置文件；散落在 <DshHome> 树里，不能整目录抓）
-  if (gated('settings')) skipScopedGroup(scope, repoRoot, 'settings', skippedByScope)
+  if (gated('settings')) skipScopedGroup(scope, repoRoot, 'settings', skippedByScope, local.dshHome)
   else {
     try {
       let wrote = 0
       for (const entry of SETTINGS_SOURCES) {
-        if (gatedItem('settings', entry.id)) { skippedByScope.push(`settings/${entry.id}: 未勾选`); continue }
+        if (gatedItem('settings', entry.id)) {
+          // 分区文件在 Node 侧写进 settings/<平台>/，PS 侧写进 settings/ 根 ——
+          // 两个位置都入队，否则 Mac 排除了、Windows 那份仍留在云端。
+          const rels = LANED_SETTINGS.has(entry.id)
+            ? [`settings/${PLATFORM_LANE}/${entry.id}`, `settings/${entry.id}`]
+            : [`settings/${entry.id}`]
+          for (const rel of rels) skipScopedItem(scope, repoRoot, rel, skippedByScope, local.dshHome)
+          continue
+        }
         const src = settingsSourcePath(local.dshHome, profileDir, entry)
         if (!existsSync(src)) continue
         const setDir = LANED_SETTINGS.has(entry.id) ? join(repoRoot, 'settings', PLATFORM_LANE) : join(repoRoot, 'settings')
@@ -1039,24 +1126,26 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 3) 提示词 / 技能 / 预设（逐组、逐项按勾选门控）
-  if (gated('prompt')) skipScopedGroup(scope, repoRoot, 'prompt', skippedByScope)
+  if (gated('prompt')) skipScopedGroup(scope, repoRoot, 'prompt', skippedByScope, local.dshHome)
   else {
-    if (gatedItem('prompt', 'AGENTS.md')) skippedByScope.push('prompt/AGENTS.md: 未勾选')
+    if (gatedItem('prompt', 'AGENTS.md')) {
+      for (const rel of [`prompt/${PLATFORM_LANE}/AGENTS.md`, 'prompt/AGENTS.md']) skipScopedItem(scope, repoRoot, rel, skippedByScope, local.dshHome)
+    }
     // 全局提示按平台分开存：里面写的是各系统的运行时路径与 shell 命令，
     // 共享一份的话 Mac 推一次就把 Windows 的 pwsh 路径换成了 macOS 的（反之亦然）。
     else copy(join(local.dshHome, 'AGENTS.md'), lanePathOf('prompt/AGENTS.md'))
-    if (gatedItem('prompt', 'prompt-inject.md')) skippedByScope.push('prompt/prompt-inject.md: 未勾选')
+    if (gatedItem('prompt', 'prompt-inject.md')) skipScopedItem(scope, repoRoot, 'prompt/prompt-inject.md', skippedByScope, local.dshHome)
     else copy(join(local.dshHome, 'prompt-inject.md'), 'prompt/prompt-inject.md')
   }
-  if (gated('skills')) skipScopedGroup(scope, repoRoot, 'skills', skippedByScope)
+  if (gated('skills')) skipScopedGroup(scope, repoRoot, 'skills', skippedByScope, local.dshHome)
   else copy(join(local.dshHome, 'skills'), 'skills')
-  if (gated('presets')) skipScopedGroup(scope, repoRoot, 'presets', skippedByScope)
+  if (gated('presets')) skipScopedGroup(scope, repoRoot, 'presets', skippedByScope, local.dshHome)
   else copy(join(local.dshHome, '.agent-presets'), 'presets')
 
   // 3.5) 会话记录（0.6.49 起 Node 引擎也做，见 runtime/conversations.mjs）：
   //      四块数据字节保真 + 仓库稳定目录名（--ws-<id>--）+ session-index.json；
   //      会话日志走 seq 护栏，避免两台机器各 append 一段后互相覆盖出 seq gap。
-  if (gated('conversations')) skipScopedGroup(scope, repoRoot, 'conversations', skippedByScope)
+  if (gated('conversations')) skipScopedGroup(scope, repoRoot, 'conversations', skippedByScope, local.dshHome)
   else {
     try {
       const conv = captureConversations({
@@ -1075,7 +1164,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 3.3) 本地源码插件（profile 里 link: 指向的目录，打包成 zip 随仓库走）
-  if (gated('local-plugins')) skipScopedGroup(scope, repoRoot, 'local-plugins', skippedByScope)
+  if (gated('local-plugins')) skipScopedGroup(scope, repoRoot, 'local-plugins', skippedByScope, local.dshHome)
   else {
     try {
       const r = captureLocalPlugins({ repoRoot, profileDir, dshHome: local.dshHome, scope })
@@ -1090,13 +1179,13 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 3.4) 技能市场台账（两个小 json；装在 storages/@montersy123/dsh-skill-market/data 下）
-  if (gated('storages-record')) skipScopedGroup(scope, repoRoot, 'storages-record', skippedByScope)
+  if (gated('storages-record')) skipScopedGroup(scope, repoRoot, 'storages-record', skippedByScope, local.dshHome)
   else {
     const dataDir = join(local.dshHome, 'storages', '@montersy123', 'dsh-skill-market', 'data')
     const pairs = [['installed.json', 'skill-market-installed.json'], ['panel.json', 'skill-market-panel.json']]
     let any = false
     for (const [leaf, repoLeaf] of pairs) {
-      if (gatedItem('storages-record', repoLeaf)) { skippedByScope.push(`storages-record/${repoLeaf}: 未勾选`); continue }
+      if (gatedItem('storages-record', repoLeaf)) { skipScopedItem(scope, repoRoot, `storages-record/${repoLeaf}`, skippedByScope, local.dshHome); continue }
       if (!existsSync(join(dataDir, leaf))) continue
       copy(join(dataDir, leaf), `storages-record/${repoLeaf}`)
       any = true
@@ -1105,7 +1194,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 3.45) 记忆数据：<AppRoot>/mnemon（记忆插件的数据目录，需要跨机一致）
-  if (gated('mnemon')) skipScopedGroup(scope, repoRoot, 'mnemon', skippedByScope)
+  if (gated('mnemon')) skipScopedGroup(scope, repoRoot, 'mnemon', skippedByScope, local.dshHome)
   else {
     const mnSrc = join(local.appRoot || '', 'mnemon')
     if (!local.appRoot || !existsSync(mnSrc)) {
@@ -1121,7 +1210,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   }
 
   // 3.5) 工作区登记表（只登记表，不搬文件树）
-  if (gated('workspace')) skipScopedGroup(scope, repoRoot, 'workspace', skippedByScope)
+  if (gated('workspace')) skipScopedGroup(scope, repoRoot, 'workspace', skippedByScope, local.dshHome)
   else {
     try {
       const r = captureWorkspaceRegistry({ repoRoot, dshHome: local.dshHome, scope, roots })
@@ -1138,7 +1227,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   // 3.6) 插件数据 / 额外路径（规则与面板、PowerShell 共用 runtime/extra-rules.mjs）
   try {
     const extraCfg = readExtraConfig(local.dshHome)
-    if (gated('plugin-data')) skipScopedGroup(scope, repoRoot, 'plugin-data', skippedByScope)
+    if (gated('plugin-data')) skipScopedGroup(scope, repoRoot, 'plugin-data', skippedByScope, local.dshHome)
     else {
       const r = capturePluginData({ repoRoot, dshHome: local.dshHome, cfg: extraCfg, scope, roots })
       files += r.files
@@ -1147,7 +1236,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
       errors.push(...r.errors)
       for (const n of r.notes) skippedByScope.push(`plugin-data: ${n}`)
     }
-    if (gated('extra')) skipScopedGroup(scope, repoRoot, 'extra', skippedByScope)
+    if (gated('extra')) skipScopedGroup(scope, repoRoot, 'extra', skippedByScope, local.dshHome)
     else {
       const r = captureExtraPaths({ repoRoot, dshHome: local.dshHome, cfg: extraCfg, scope, roots })
       files += r.files
@@ -2379,6 +2468,15 @@ export async function runCli(argv) {
         console.log(pushed.err || pushed.out || '已推送')
       }
       if (useWebdav) {
+        // 「删除云端副本」队列必须在上传**之前**消费：先删掉被排除/关组的那些，
+        // 再传剩下的。顺序反了会把刚删的又传回去（PS 侧 sync.ps1 也是这个顺序）。
+        const delQ = readCloudDeleteQueue(dshHome)
+        if (delQ.prefixes.length) {
+          const del = await deletePrefixes(w, delQ.prefixes)
+          console.log(`云端清理：按「删除云端副本」删除 ${del.deleted.length} 个文件（${delQ.prefixes.length} 条前缀）`)
+          for (const e of del.errors) console.error(`  [!] ${e}`)
+          clearCloudDeleteQueue(dshHome)
+        }
         const up = await uploadRepo(w, repoRoot)
         for (const e of up.errors) console.error(`  [!] ${e}`)
         console.log(`WebDAV 上传：上传 ${up.uploaded.length} · 跳过 ${up.skipped.length} · 错误 ${up.errors.length}`)
