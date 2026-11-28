@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.4](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.3...v0.7.4) (2026-11-28)
+
+
+### Bug Fixes
+
+* **capture:** 根外绝对路径体检先剥注释，别把历史沿革当死路径 ([3879de2](https://github.com/huanyu-a/dsh-profile-config-sync/commit/3879de2f25b49410b5451d280a6b1b975a611010))
+
 ## [0.7.3](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.2...v0.7.3) (2026-11-28)
 
 
