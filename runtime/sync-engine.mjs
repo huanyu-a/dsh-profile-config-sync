@@ -820,6 +820,58 @@ function pickRepoRel(repoRoot, rel) {
   return null
 }
 
+/**
+ * cordis.patch.yml 是个混合文件：模型 provider / model 清单 / 默认模型是「跨机器该一致」的共享配置，
+ * shell 路由与可执行体路径是「必须各机器独立」的机器配置。早先整份按平台分区，把模型也一起隔开了 ——
+ * 实测 Windows 有 7 个 provider / 48 个 model，Mac 只有 3 个 / 17 个，拉取永远拿不到对方的模型。
+ *
+ * 现在按条目拆：下面这两个 id 抽进共享区 profile/models.yml（不分平台），其余留在 profile/<平台>/cordis.patch.yml。
+ * 合并语义是「整份覆盖」：共享区那份直接替换本机对应条目，不做并集（用户明确要求互相覆盖）。
+ */
+const SHARED_PATCH_IDS = new Set(['llm-pi-ai', 'agent-default-model'])
+const SHARED_PATCH_REL = 'profile/models.yml'
+
+/**
+ * 把 patch 文本按顶层 `- id:` 切成块。不引 YAML 解析器（零依赖约束）：
+ * DSH 的 patch 就是一个顶层列表，条目边界固定在行首 `- id:`，按行切足够且不会误伤缩进内容。
+ * 返回 { preamble, entries: [{ id, text }] }；preamble 是第一个条目之前的注释头。
+ */
+export function splitPatchEntries(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n')
+  const preamble = []
+  const entries = []
+  let cur = null
+  for (const line of lines) {
+    const m = /^- id:\s*(.+?)\s*$/.exec(line)
+    if (m) {
+      if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n') })
+      cur = { id: m[1], lines: [line] }
+    } else if (cur) cur.lines.push(line)
+    else preamble.push(line)
+  }
+  if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n') })
+  return { preamble: preamble.join('\n'), entries }
+}
+
+/** 拆出共享条目与机器条目。同 id 多次出现时全部归到同一侧，保持原顺序。 */
+export function partitionPatch(text) {
+  const { preamble, entries } = splitPatchEntries(text)
+  const shared = entries.filter((e) => SHARED_PATCH_IDS.has(e.id))
+  const machine = entries.filter((e) => !SHARED_PATCH_IDS.has(e.id))
+  return { preamble, shared, machine }
+}
+
+/** 拼回一份 patch：机器条目在前（保持本机顺序），共享条目追加在后（后写的生效）。 */
+export function composePatch(preamble, machineEntries, sharedText) {
+  const head = String(preamble || '').trim()
+  const parts = []
+  if (head) parts.push(head)
+  for (const e of machineEntries) parts.push(String(e.text || '').replace(/\s+$/, ''))
+  const shared = String(sharedText || '').trim()
+  if (shared) parts.push(shared)
+  return parts.join('\n\n') + '\n'
+}
+
 /** 这些设置文件里写着绝对路径（工作区根），三端不能共用一份 → 按平台分区存。 */
 const LANED_SETTINGS = new Set(['dsh-workspaces.json', 'dsh-qq-workspaces.json', 'workspace-archives.json'])
 
@@ -1030,7 +1082,31 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   if (isDir(profileDir)) {
     // 机器相关的文件进本平台分区（profile/<platform>/...），根目录那份留给老客户端
     copy(join(profileDir, 'package.json'), lanePathOf('profile/package.json'))
-    copy(join(profileDir, 'cordis.patch.yml'), lanePathOf('profile/cordis.patch.yml'))
+    // cordis.patch.yml 按条目拆：模型 provider / 默认模型进共享区（跨机器覆盖），其余留平台分区。
+    {
+      const patchSrc = join(profileDir, 'cordis.patch.yml')
+      if (existsSync(patchSrc)) {
+        try {
+          const raw = readFileSync(patchSrc, 'utf8')
+          const parts = partitionPatch(raw)
+          const machineText = composePatch(parts.preamble, parts.machine, '')
+          const sharedText = parts.shared.length ? parts.shared.map((e) => e.text).join('\n\n') + '\n' : ''
+          const writeIfChanged = (rel, text) => {
+            const dst = join(repoRoot, fromRepoPath(rel))
+            let before = ''
+            try { before = readFileSync(dst, 'utf8') } catch { /* 新文件 */ }
+            if (before === text) return
+            mkdirSync(dirname(dst), { recursive: true })
+            writeFileSync(dst, text, 'utf8')
+            changed.push(rel)
+          }
+          writeIfChanged(lanePathOf('profile/cordis.patch.yml'), toTokenText(machineText, roots).replace(/\r\n/g, '\n'))
+          if (sharedText) writeIfChanged(SHARED_PATCH_REL, toTokenText(sharedText, roots).replace(/\r\n/g, '\n'))
+        } catch (e) {
+          errors.push(`profile/cordis.patch.yml: ${(e && e.message) || e}`)
+        }
+      }
+    }
     copy(join(profileDir, 'package-lock.json'), lanePathOf('profile/package-lock.json'))
     copy(join(profileDir, 'pnpm-lock.yaml'), lanePathOf('profile/pnpm-lock.yaml'))
     // 0.6.49 补：`cordis.yml` 是「哪些插件开着」的名单、`pnpm-workspace.yaml` 是 hoisted 布局，
@@ -1633,7 +1709,39 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     }
   } else {
     pull('profile/package.json', join(profileDir, 'package.json'))
-    pull('profile/cordis.patch.yml', join(profileDir, 'cordis.patch.yml'))
+    // cordis.patch.yml：机器条目取本平台分区那份，模型条目取共享区那份（整份覆盖，不做并集）。
+    // 早先整份 pull 平台分区 → Windows 的 7 个 provider / 48 个 model 永远到不了 Mac。
+    {
+      const patchDst = join(profileDir, 'cordis.patch.yml')
+      const machinePick = pickRepoRel(repoRoot, 'profile/cordis.patch.yml')
+      const sharedPath = join(repoRoot, fromRepoPath(SHARED_PATCH_REL))
+      if (machinePick || existsSync(sharedPath)) {
+        try {
+          let machineRaw = ''
+          if (machinePick) machineRaw = readFileSync(join(repoRoot, fromRepoPath(machinePick.rel)), 'utf8')
+          else { try { machineRaw = readFileSync(patchDst, 'utf8') } catch { machineRaw = '' } }
+          const parts = partitionPatch(expandTokenText(machineRaw, roots))
+          let sharedRaw = ''
+          try { sharedRaw = expandTokenText(readFileSync(sharedPath, 'utf8'), roots) } catch { sharedRaw = '' }
+          // 共享区没有时保留本机原有的模型条目，别把本机模型清空
+          if (!sharedRaw.trim()) sharedRaw = parts.shared.map((e) => e.text).join('\n\n')
+          const merged = composePatch(parts.preamble, parts.machine, sharedRaw).replace(/\r\n/g, '\n')
+          let before = ''
+          try { before = readFileSync(patchDst, 'utf8') } catch { /* 新文件 */ }
+          if (before !== merged) {
+            if (dryRun) written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+            else {
+              backupBeforeWrite(SHARED_PATCH_REL, patchDst, local.dshHome, errors)
+              mkdirSync(dirname(patchDst), { recursive: true })
+              writeFileSync(patchDst, merged, 'utf8')
+              written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+            }
+          }
+        } catch (e) {
+          errors.push(`profile/cordis.patch.yml: ${(e && e.message) || e}`)
+        }
+      }
+    }
     pull('profile/cordis.yml', join(profileDir, 'cordis.yml'))
     pull('profile/pnpm-workspace.yaml', join(profileDir, 'pnpm-workspace.yaml'))
   }

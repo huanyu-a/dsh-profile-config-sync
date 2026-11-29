@@ -1405,6 +1405,66 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
       /if \(\$st -and \$st\.PSObject\.Properties\[\$key\]\)/.test(pePs) && /switchOn = st && st\[key\] === true/.test(peMjs),
       '字段缺失时一端放行一端拦截，两台行为不一致')
   }
+
+  // ── 0.7.7：模型配置跨机器共享（cordis.patch.yml 按条目拆）──
+  // 实测缺陷：整份 patch 按平台分区 → Windows 7 个 provider / 48 个 model，Mac 只有 3 个 / 17 个，
+  // 拉取永远拿不到对方的模型。用户明确要求「模型配置互相覆盖」。
+  {
+    const engMod2 = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs')).href)
+    const sample = [
+      '# 头部注释',
+      '- id: agent-default-model',
+      '  name: "@deepseek-ai/dsh-agent-default-model"',
+      '  config:',
+      '    provider: jev',
+      '    model: tierflow-auto',
+      '- id: terminal-controller',
+      '  config:',
+      '    shell: C:\\pwsh.exe',
+      '- id: llm-pi-ai',
+      '  config:',
+      '    providers:',
+      '      tokenrhythm:',
+      '        models:',
+      '          - id: glm-5.3',
+      '- id: ui-theme',
+      '  config:',
+      '    preference: dark',
+    ].join('\n')
+    const parts = engMod2.partitionPatch(sample)
+    check('patch 按顶层 - id 切块：共享条目只挑模型相关的两个',
+      parts.shared.map((e) => e.id).join(',') === 'agent-default-model,llm-pi-ai'
+      && parts.machine.map((e) => e.id).join(',') === 'terminal-controller,ui-theme',
+      JSON.stringify({ shared: parts.shared.map(e=>e.id), machine: parts.machine.map(e=>e.id) }))
+    check('缩进里的 - id 不被当成条目边界（model 清单不会被切碎）',
+      parts.shared.find((e) => e.id === 'llm-pi-ai').text.includes('- id: glm-5.3'),
+      '嵌套 model 条目被误当顶层')
+    check('preamble（头部注释）单独保留，不混进条目',
+      parts.preamble.includes('# 头部注释') && !parts.shared.some((e) => e.text.includes('# 头部注释')),
+      parts.preamble)
+    const merged = engMod2.composePatch(parts.preamble, parts.machine, parts.shared.map((e) => e.text).join('\n\n'))
+    const back = engMod2.partitionPatch(merged)
+    check('拼回后再拆一次结果一致（往返无损）',
+      back.shared.length === 2 && back.machine.length === 2 && merged.includes('C:\\pwsh.exe'),
+      merged.slice(0, 120))
+    check('合并语义是整份覆盖：共享段替换本机同 id 条目，不做并集',
+      (() => {
+        const localSample = sample.replace('provider: jev', 'provider: tierflow').replace('tokenrhythm:', 'magpie:')
+        const lp = engMod2.partitionPatch(localSample)
+        const out = engMod2.composePatch(lp.preamble, lp.machine, parts.shared.map((e) => e.text).join('\n\n'))
+        return out.includes('provider: jev') && !out.includes('provider: tierflow')
+          && out.includes('tokenrhythm:') && !out.includes('magpie:')
+      })(),
+      '共享段没有整份覆盖本机模型条目')
+    const engSrc2 = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs'), 'utf8')
+    check('capture 把模型段写进共享区 profile/models.yml（不分平台）',
+      engSrc2.includes("const SHARED_PATCH_REL = 'profile/models.yml'")
+      && /writeIfChanged\(SHARED_PATCH_REL/.test(engSrc2),
+      '模型段仍写在平台分区里')
+    check('apply 用共享段覆盖本机模型条目；共享区为空时不清空本机模型',
+      /if \(!sharedRaw\.trim\(\)\) sharedRaw = parts\.shared/.test(engSrc2),
+      '共享区缺失时会把本机模型清空')
+  }
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)
     && /config-sync-overwrite\.json/.test(app)
