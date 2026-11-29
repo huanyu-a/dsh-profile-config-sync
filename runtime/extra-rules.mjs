@@ -42,7 +42,15 @@ export const EXTRA_DEFAULT_EXCLUDE = [
  * browser-profiles 规则整条失效 —— 那目录里有几千个文件、268MB，含密码库与登录态。
  */
 export const EXTRA_MANDATORY_SKIP_DIRS = ['browser-profiles']
-export const EXTRA_MANDATORY_EXCLUDES = ['browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State']
+// SQLite 运行态文件：程序开着时 -shm/-wal 必然被独占锁定，读一次就抛 EBUSY/EPERM，
+// 整次同步直接崩（实测 issue #17：xiaocan.db-shm）。它们本来也不是配置而是运行期状态，
+// 任何情况下都不该进仓库 —— 放进强制名单，用户改 exclude（整份替换语义）也删不掉。
+// 与 dsh-sync-common.ps1 的 $SyncExtraMandatoryExcludes 保持一致（跨引擎必须对齐）。
+export const EXTRA_MANDATORY_EXCLUDES = [
+  'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State',
+  '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
+  '*-shm', '*-wal', '*-journal',
+]
 
 export function extraConfigPath(dshHome) { return join(dshHome, EXTRA_CONFIG_NAME) }
 

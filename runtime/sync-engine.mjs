@@ -426,6 +426,7 @@ export function copyWithTokens(src, dst, roots) {
   if (st.isDirectory()) {
     mkdirSync(dst, { recursive: true })
     let files = 0, bytes = 0
+    const unreadable = []
     for (const e of readdirSync(src, { withFileTypes: true })) {
       if (SKIP_DIRS.has(e.name)) continue
       if (e.isSymbolicLink && e.isSymbolicLink()) continue
@@ -434,14 +435,21 @@ export function copyWithTokens(src, dst, roots) {
       const r = copyWithTokens(join(src, e.name), join(dst, e.name), roots)
       files += r.files
       bytes += r.bytes
+      if (r.unreadable && r.unreadable.length) unreadable.push(...r.unreadable)
     }
-    return { files, bytes }
+    return unreadable.length ? { files, bytes, unreadable } : { files, bytes }
   }
   if (!isFile(src)) return { files: 0, bytes: 0 }
   const name = basename(src)
   if (hasSecretLeak(name, '')) return { files: 0, bytes: 0 }
   if (fileLooksSecret(src, st.size)) return { files: 0, bytes: 0 }
   const binary = isBinaryName(name) || !isTextName(name)
+  // 被别的进程独占（SQLite -shm、正在写的日志）或无权限时跳过这一个文件，其余照抓 ——
+  // 一个锁住的文件不该让整次 push 崩（实测 issue #17）。与 capture.ps1 的
+  // Read-SyncFileBytesOrNull 同语义；unreachable 记进 result 由调用方汇总。
+  try { readFileSync(src) } catch {
+    return { files: 0, bytes: 0, unreadable: [src] }
+  }
   mkdirSync(dirname(dst), { recursive: true })
   if (binary) {
     // 内容一致就别重写：否则每次 capture 都刷一遍 mtime，还谎报「本轮改了 N 个文件」
@@ -844,12 +852,12 @@ export function splitPatchEntries(text) {
   for (const line of lines) {
     const m = /^- id:\s*(.+?)\s*$/.exec(line)
     if (m) {
-      if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n') })
+      if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
       cur = { id: m[1], lines: [line] }
     } else if (cur) cur.lines.push(line)
     else preamble.push(line)
   }
-  if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n') })
+  if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
   return { preamble: preamble.join('\n'), entries }
 }
 

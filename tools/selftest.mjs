@@ -15,7 +15,7 @@
  * 平台相关断言按 process.platform 分支：Windows 生成 .cmd，POSIX 生成 .sh。
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -1495,6 +1495,23 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
       /\$merged -match/.test(appPs2) && /展开占位符失败：cordis\.patch\.yml/.test(appPs2),
       '合并路径漏了占位符校验')
   }
+    const engIdem = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs')).href)
+    check('拆块时归一尾部空白：往返幂等，连跑 5 轮不漂移',
+      (() => {
+        // 注意：compose 的规范顺序是「机器条目在前、共享段在后」，所以非规范顺序的输入
+        // 第一轮会被重排（这是预期行为）；幂等要看**第二轮之后**是否稳定、空行有没有越堆越多。
+        const t2 = ['# head', '- id: a', '  x: 1', '', '- id: llm-pi-ai', '  providers:', '    p: 1', '', '- id: b', '  y: 2', ''].join('\n')
+        const canon = (text) => {
+          const pp = engIdem.partitionPatch(text)
+          return engIdem.composePatch(pp.preamble, pp.machine, pp.shared.map((e) => e.text).join('\n\n'))
+        }
+        const b0 = canon(t2)
+        let cur = b0
+        for (let i = 0; i < 5; i++) cur = canon(cur)
+        const blanks = (t3) => (t3.match(/\n\n\n/g) || []).length
+        return cur === b0 && blanks(b0) === 0 && blanks(cur) === 0 && b0.includes('- id: llm-pi-ai')
+      })(),
+      '往返不幂等：每次 push/pull 都会多堆空行，产生假 diff')
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)
     && /config-sync-overwrite\.json/.test(app)
@@ -1704,6 +1721,68 @@ console.log('== 跨机路径占位符与问题反馈 ==')
     check('反馈列表渲染上限与后端一致（50 条，早先只画前 20 条）',
       cliSrc2.includes('shown.slice(0, 50)') && !cliSrc2.includes('shown.slice(0, 20)'),
       '渲染上限')
+  }
+
+  // ── issue #17：被占用的文件不该让整次 push 崩 ──
+  // 实测：额外路径里的 SQLite xiaocan.db-shm 被独占，ReadAllBytes 抛 IOException，
+  // $ErrorActionPreference='Stop' 一路冒到顶，整次推送失败。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const commonPs2 = readFileSync(join(selfDir, '..', 'runtime', 'dsh-sync-common.ps1'), 'utf8')
+    const capPs3 = readFileSync(join(selfDir, '..', 'runtime', 'capture.ps1'), 'utf8')
+    const rules = await import(pathToFileURL(join(selfDir, '..', 'runtime', 'extra-rules.mjs')).href)
+    check('PS 有容错读文件助手（占用/无权限返回 null，不抛）',
+      /function Read-SyncFileBytesOrNull[\s\S]*?catch \{ return \$null \}/.test(commonPs2),
+      '缺容错读助手：一个锁住的文件就会中断整次抓取')
+    check('PS 三个读取点都走容错助手（文本/二进制/镜像归一）',
+      (capPs3.match(/Read-SyncFileBytesOrNull/g) || []).length >= 3,
+      '仍有裸 ReadAllBytes 的抓取路径')
+    check('SQLite 运行态文件进强制排除（用户改 exclude 也删不掉）',
+      /'\*\.db-shm', '\*\.db-wal', '\*\.db-journal'/.test(commonPs2)
+      && rules.EXTRA_MANDATORY_EXCLUDES.includes('*.db-shm')
+      && rules.EXTRA_MANDATORY_EXCLUDES.includes('*-wal'),
+      '两引擎的强制排除名单没对齐')
+    check('读不出 ≠ 含凭据：分类成 unreadable 而不是 secret',
+      /if \(\$null -eq \(Read-SyncFileBytesOrNull \$f\.FullName\)\)/.test(commonPs2)
+      && /Add-SyncNotice -Kind 'unreadable'/.test(commonPs2),
+      '被锁文件被误报成含令牌')
+    check('unreadable 进清单统计（PS / host / client 三处都认）',
+      /'context-state', 'unreadable'/.test(commonPs2)
+      && readFileSync(join(selfDir, '..', 'index.js'), 'utf8').includes("'skipped', 'unreadable']")
+      && readFileSync(join(selfDir, '..', 'client.js'), 'utf8').includes("'unreadable':"),
+      '清单里记了但面板不显示')
+    check('Save-SyncNotices 不往管道吐返回值（否则混进文件清单）',
+      /\[void\]\(Write-FileAtomic \$p \(\$obj/.test(commonPs2),
+      'Add-SyncNotice 的 True 会混进 Get-PluginDataFiles 的返回数组')
+    const engU = await import(pathToFileURL(join(selfDir, '..', 'runtime', 'sync-engine.mjs')).href)
+    const uHome = mkdtempSync(join(tmpdir(), 'dsh-unreadable-'))
+    try {
+      mkdirSync(join(uHome, 'src'), { recursive: true })
+      writeFileSync(join(uHome, 'src', 'good.json'), 'ok', 'utf8')
+      writeFileSync(join(uHome, 'src', 'locked.dat'), 'x', 'utf8')
+      chmodSync(join(uHome, 'src', 'locked.dat'), 0o000)
+      const r = engU.copyWithTokens(join(uHome, 'src'), join(uHome, 'dst'), {})
+      check('Node 侧同样跳过读不出的文件并上报（其余照抓）',
+        r.files === 1 && Array.isArray(r.unreadable) && r.unreadable.length === 1
+        && existsSync(join(uHome, 'dst', 'good.json')) && !existsSync(join(uHome, 'dst', 'locked.dat')),
+        JSON.stringify({ files: r.files, unreadable: r.unreadable }))
+      chmodSync(join(uHome, 'src', 'locked.dat'), 0o644)
+    } finally { rmSync(uHome, { recursive: true, force: true }) }
+  }
+
+  // ── issue #16：0.6.47 的更新器自举死锁，面板要如实告知 ──
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const idx3 = readFileSync(join(selfDir, '..', 'index.js'), 'utf8')
+    const cli3 = readFileSync(join(selfDir, '..', 'client.js'), 'utf8')
+    check('host 标记 legacyUpdater（低于 0.7.1 的更新器算不出 sha512）',
+      /legacyUpdater: compareVersion\(PLUGIN_VERSION, '0\.7\.1'\) < 0/.test(idx3),
+      '面板无法区分「这一版的更新器本身坏了」')
+    check('client 渲染手动升级指引（而不是让用户反复点重启并安装）',
+      /const legacyUpdater = u\.legacyUpdater === true/.test(cli3)
+      && /pnpm add -w dsh-profile-config-sync@latest/.test(cli3)
+      && (cli3.match(/\+ legacyHint/g) || []).length >= 2,
+      '低版本用户看不到破局办法')
   }
   check('跨站请求被拒（roots）', await (async () => {
     const r = await call('/config-sync/roots', {

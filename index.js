@@ -2148,7 +2148,7 @@ function readAutoResult(dshHome) {
  * 就回落到 ~/.dsh/sync-notices.json。两种情况都做裁剪，避免一个几万文件的仓库把 /status 撑爆。
  */
 function readNoticeList(dshHome, fromResult) {
-  const KINDS = ['plugin-missing', 'context-state', 'history', 'too-large', 'failed', 'skipped']
+  const KINDS = ['plugin-missing', 'context-state', 'history', 'too-large', 'failed', 'skipped', 'unreadable']
   let raw = fromResult
   if (!raw || !Array.isArray(raw.items)) {
     try {
@@ -3604,6 +3604,12 @@ function updatePayload(state, settings = {}, resolvedToken = null) {
       sha1: String(remote.sha1 || ''),
     } : null,
     hasUpdate: remote ? compareVersion(remote.version, PLUGIN_VERSION) > 0 : false,
+    // 0.6.47 的更新器有已知缺陷：算 sha512 时把 FileStream 传给 TransformBlock(byte[]…)，
+    // PowerShell 7 找不到重载 → 「无法计算安装包 sha512」→ 退出码 7，永远装不上新版。
+    // 修复在 0.7.1，但装新版要靠这个坏掉的更新器 —— 自举死锁（实测 issue #16：
+    // 0.6.47 想升 0.7.6，面板连点「重启并安装」都失败）。低于 0.7.1 的版本必须手动升一次，
+    // 面板如实把它讲出来，而不是让用户反复点。
+    legacyUpdater: compareVersion(PLUGIN_VERSION, '0.7.1') < 0,
     checking: state.checking,
     checkedAt: state.checkedAt || 0,
     error: state.error || '',

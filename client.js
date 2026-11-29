@@ -2749,6 +2749,7 @@ window.__ModuleLoader__.load({
       if (!notices || !notices.total) return null
       const kindLabel = (k) => ({
         'plugin-missing': M('插件没装', 'Plugin missing'),
+        'unreadable': M('被占用/无权限读', 'Locked / unreadable'),
         'context-state': M('缺压缩状态', 'No compaction state'),
         'too-large': M('超过单文件上限', 'Over size cap'),
         history: M('历史里的超限文件', 'Oversized in history'),
@@ -3149,6 +3150,10 @@ window.__ModuleLoader__.load({
         const preparedReady = !!(prepared && prepared.ready)
         const preparedKb = Math.round((prepared && prepared.size ? prepared.size : 0) / 1024)
         const failed = !has && u.ok === false && !restartRequired
+        // 低于 0.7.1 的版本自带坏掉的更新器（算 sha512 时 FileStream 传给 TransformBlock(byte[])，
+        // PowerShell 7 找不到重载 → 退出码 7，永远装不上新版）。装新版又得靠它 —— 自举死锁。
+        // 面板要把这句讲明白，并给出能真正破局的手动命令（实测 issue #16）。
+        const legacyUpdater = u.legacyUpdater === true
         const kind = (restartRequired || preparedReady || has) ? 'warn' : (failed ? 'error' : 'ok')
         const notesText = (u.remote && (langIsZh() ? (u.remote.notes || u.remote.notesEn) : (u.remote.notesEn || u.remote.notes))) || ''
         // 检查失败时仅在 error 尚未带明细时补充 sourceNote，避免把各源报错打印两遍
@@ -3159,6 +3164,14 @@ window.__ModuleLoader__.load({
           ? M(
             `（${badSources.map((x) => `${x.host || x.url}: ${x.error || '失败'}`).join('；')}）`,
             ` (${badSources.map((x) => `${x.host || x.url}: ${x.error || 'failed'}`).join('; ')})`,
+          )
+          : ''
+        const legacyHint = legacyUpdater
+          ? M(
+            ` · 注意：${local} 这一版的更新器有已知缺陷（算不出安装包 sha512，装不上新版），要先手动升一次：`
+            + `用 DSH 自带 pnpm 执行 “pnpm add -w dsh-profile-config-sync@latest”`,
+            ` · Note: ${local} ships a broken updater (it cannot compute the package sha512, so it never installs a new version). `
+            + `Update once by hand: run "pnpm add -w dsh-profile-config-sync@latest" with DSH's bundled pnpm`,
           )
           : ''
         const label = restartRequired
@@ -3177,12 +3190,12 @@ window.__ModuleLoader__.load({
             ? M(
               `已下载 ${prepared.version}${preparedKb ? `（${preparedKb} KB）` : ''} · 点「重启并安装」退出后装好并自动重开`,
               `Downloaded ${prepared.version}${preparedKb ? ` (${preparedKb} KB)` : ''} — "Restart & install" exits, installs and relaunches`,
-            )
+            ) + legacyHint
             : (has
               ? M(
                 `当前 ${local} → 可更新到 ${remote}${notesText ? ` · ${notesText}` : ''}`,
                 `Current ${local} → can update to ${remote}${notesText ? ` · ${notesText}` : ''}`,
-              )
+              ) + legacyHint
               : (failed
                 ? M(`读不到 npm 上的版本信息：${u.error || '未知原因'}${sourceNote}`, `Cannot read the version info from npm: ${u.error || 'unknown reason'}${sourceNote}`)
                 : (u.checkedAt ? M(`当前 ${local}，npm 上没有更新的版本`, `Current ${local}; no newer version on npm`) : M('正在读 npm 上的版本…', 'Reading the version list from npm…')))))

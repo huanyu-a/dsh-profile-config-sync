@@ -715,13 +715,22 @@ function NormalizeTree($dir) {
   Get-ChildItem -LiteralPath $dir -Recurse -File -Force | ForEach-Object {
     $ext = $_.Extension.ToLower()
     if ($ext -in @('.tgz', '.zip', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.exe', '.dll', '.wasm')) { return }
+    $rawBytes = Read-SyncFileBytesOrNull $_.FullName
+    if ($null -eq $rawBytes) { return }
     $norm = Get-TrackedText $_.FullName
-    $raw = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($_.FullName))
+    $raw = [Text.Encoding]::UTF8.GetString($rawBytes)
     if ($raw -ceq $norm.Text) { return }
     [IO.File]::WriteAllText($_.FullName, $norm.Text, (New-Object Text.UTF8Encoding($norm.Bom, $false)))
   }
 }
 function CopyTracked($src, $dst, $label) {
+  # 与 CopyTrackedTokens 同一道兜底：读不出就跳过这一个文件，别中断整次抓取
+  if ($null -eq (Read-SyncFileBytesOrNull $src)) {
+    $why = '文件被别的进程占用或无读取权限，本次跳过（其余文件照常同步）'
+    Warn ($label + '：' + $why)
+    Add-SyncNotice -Kind 'unreadable' -Path $label -Reason $why
+    return
+  }
   $ext = [IO.Path]::GetExtension($src).ToLower()
   if ($ext -in @('.tgz', '.zip', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.exe', '.dll', '.wasm')) {
     $isNew = -not (Test-Path -LiteralPath $dst)
@@ -1131,12 +1140,18 @@ function CopyTrackedTokens($src, $dst, $label, $roots) {
   # 文本：占位符化（{{APP_ROOT}} / {{DSH_HOME}} / {{WORKSPACE_HOME}}）+ LF；二进制：字节保真
   $ext = [IO.Path]::GetExtension($src).ToLower()
   $bin = $ext -in @('.tgz', '.zip', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp', '.exe', '.dll', '.wasm', '.pdf', '.dat', '.woff', '.woff2', '.ttf', '.otf')
+  # 读不出（被独占 / 无权限）就跳过这一个文件：一个锁住的 SQLite -shm 不该让整次 push 崩。
+  $bytes = Read-SyncFileBytesOrNull $src
+  if ($null -eq $bytes) {
+    $why = '文件被别的进程占用或无读取权限，本次跳过（其余文件照常同步）'
+    Warn ($label + '：' + $why)
+    Add-SyncNotice -Kind 'unreadable' -Path $label -Reason $why
+    return
+  }
   if (-not $bin) {
-    $probe = [IO.File]::ReadAllBytes($src)
-    if ($probe.Length -gt 0 -and $probe -contains 0) { $bin = $true }
+    if ($bytes.Length -gt 0 -and $bytes -contains 0) { $bin = $true }
   }
   if ($bin) { CopyTracked $src $dst $label; return }
-  $bytes = [IO.File]::ReadAllBytes($src)
   $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
   $text = [Text.Encoding]::UTF8.GetString($bytes)
   if ($hasBom -and $text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }

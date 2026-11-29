@@ -60,7 +60,7 @@ function Save-SyncNotices {
     $dir = Split-Path -Parent $p
     if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $byKind = [ordered]@{}
-    foreach ($k in @('too-large', 'history', 'skipped', 'failed', 'plugin-missing', 'context-state')) {
+    foreach ($k in @('too-large', 'history', 'skipped', 'failed', 'plugin-missing', 'context-state', 'unreadable')) {
       $byKind[$k] = @($script:SyncNoticeItems | Where-Object { $_.kind -eq $k }).Count
     }
     $obj = [ordered]@{
@@ -70,7 +70,7 @@ function Save-SyncNotices {
       byKind = $byKind
       items  = @($script:SyncNoticeItems)
     }
-    Write-FileAtomic $p ($obj | ConvertTo-Json -Depth 4) (New-Object Text.UTF8Encoding $false)
+    [void](Write-FileAtomic $p ($obj | ConvertTo-Json -Depth 4) (New-Object Text.UTF8Encoding $false))
   } catch { }
 }
 
@@ -92,6 +92,13 @@ function Reset-SyncNotices([string]$dshHome, [string]$mode) {
   $script:SyncNoticeItems.Clear()
   $script:SyncNoticeLoaded = $true
   Save-SyncNotices
+}
+
+# 读一个文件的字节；被别的进程独占（SQLite -shm、正在写的日志）或无权限时返回 $null，
+# 由调用方跳过这一个文件并记进未同步清单 —— 一个锁住的文件不该让整次 push 崩掉。
+# 实测 issue #17：ReadAllBytes 抛 IOException，$ErrorActionPreference='Stop' 一路冒到顶。
+function Read-SyncFileBytesOrNull([string]$Path) {
+  try { return [IO.File]::ReadAllBytes($Path) } catch { return $null }
 }
 
 function Add-SyncNotice {
@@ -125,6 +132,7 @@ function Get-SyncNoticesSummary($notices) {
   if ($bk.skipped -gt 0) { $parts += ("{0} 个被规则跳过" -f $bk.skipped) }
   if ($bk.failed -gt 0) { $parts += ("{0} 个写入/推送失败" -f $bk.failed) }
   if ($bk.'plugin-missing' -gt 0) { $parts += ("{0} 个插件没装" -f $bk.'plugin-missing') }
+  if ($bk.'unreadable' -gt 0) { $parts += ("{0} 个文件被占用/无权限读" -f $bk.'unreadable') }
   if ($bk.'context-state' -gt 0) { $parts += ("{0} 个会话缺压缩状态" -f $bk.'context-state') }
   return ($parts -join '、')
 }
@@ -601,7 +609,13 @@ $SyncExtraMandatorySkipDirs = @(
   'browser-profiles'
 )
 $SyncExtraMandatoryExcludes = @(
-  'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State'
+  'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State',
+  # SQLite 运行态文件：程序开着时 -shm/-wal 必然被独占锁定，读一次就抛
+  # 「being used by another process」，整次 push 直接崩（实测 issue #17：xiaocan.db-shm）。
+  # 它们本来也不是配置而是运行期状态，任何情况下都不该进仓库 —— 所以放进强制名单，
+  # 用户在面板里改 exclude（整份替换语义）也删不掉。
+  '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
+  '*-shm', '*-wal', '*-journal'
 )
 
 # 浏览器剖面 / 凭据库：插件把 CDP 用的 Edge/Chrome 用户目录放在这里，本机实测
@@ -956,7 +970,15 @@ function Get-PluginDataFiles([string]$slotDir, $cfg, [string]$baseDir = '') {
       if ($files.Count -ge $limit) { return }
       $rel = Get-RelPath $baseDir $f.FullName
       if (Test-SyncExtraSkip $rel ([long]$f.Length) $cfg) { continue }
-      if (Test-SyncExtraSecret $f.FullName) { [void]$script:SyncExtraSecretSkips.Add($rel); continue }
+      if (Test-SyncExtraSecret $f.FullName) {
+        # 读不出的文件也会让上面返回 $true（读不了=判不了，宁可跳过）。但那不是「含凭据」，
+        # 如实分类成 unreadable，别让面板把被 SQLite 锁住的文件说成有令牌。
+        if ($null -eq (Read-SyncFileBytesOrNull $f.FullName)) {
+          Warn ($rel + '：文件被别的进程占用或无读取权限，本次跳过（其余文件照常同步）')
+          [void](Add-SyncNotice -Kind 'unreadable' -Path $rel -Reason '文件被别的进程占用或无读取权限，本次跳过（其余文件照常同步）')
+        } else { [void]$script:SyncExtraSecretSkips.Add($rel) }
+        continue
+      }
       [void]$files.Add([pscustomobject]@{ rel = $rel; full = $f.FullName; size = [long]$f.Length })
     }
     foreach ($sub in (Get-ChildItem -LiteralPath $dir -Directory -Force -ErrorAction SilentlyContinue)) {
@@ -1652,14 +1674,14 @@ function Split-PatchEntries([string]$Text) {
   $cur = New-Object Collections.Generic.List[string]
   foreach ($line in $lines) {
     if ($line -match '^- id:\s*(.+?)\s*$') {
-      if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = ($cur -join "`n") }) }
+      if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
       $curId = $Matches[1]
       $cur = New-Object Collections.Generic.List[string]
       $cur.Add($line)
     } elseif ($null -ne $curId) { $cur.Add($line) }
     else { $preamble.Add($line) }
   }
-  if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = ($cur -join "`n") }) }
+  if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
   return @{ Preamble = ($preamble -join "`n"); Entries = $entries }
 }
 
