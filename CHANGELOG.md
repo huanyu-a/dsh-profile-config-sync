@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.6...v0.8.0) (2026-11-29)
+
+
+### Features
+
+* **sync:** 模型配置跨机器共享 —— cordis.patch.yml 按条目拆，模型段进 profile/models.yml ([b4218ed](https://github.com/huanyu-a/dsh-profile-config-sync/commit/b4218edc97d81eb39240d7d1c9294f3f24eec94a))
+
 ## [0.7.6](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.5...v0.7.6) (2026-11-28)
 
 
