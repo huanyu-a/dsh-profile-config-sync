@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.0...v0.8.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **sync:** 模型共享补齐 Windows/PowerShell 侧 —— PS capture/apply 与 Node 引擎逐字节一致 ([e35ccde](https://github.com/huanyu-a/dsh-profile-config-sync/commit/e35ccdeef1eb9a9fc3b4543b10001324681d3b3b))
+
 ## [0.8.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.7.6...v0.8.0) (2026-11-29)
 
 
