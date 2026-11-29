@@ -794,7 +794,36 @@ if ($pkgRaw) {
     Ok "更新 profile\package.json（link 路径已归一为 $AppRootToken）"
   }
 }
-foreach ($f in @('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml', 'cordis.patch.yml')) {
+# cordis.patch.yml 单独处理：模型段进共享区 profile\models.yml（跨机器覆盖），其余留根目录那份。
+# Windows 是根分区（PS 不写平台子目录），Mac/Linux 写 profile/<平台>/。两边都读同一个共享区。
+$patchSrc = Join-Path $ProfileDir 'cordis.patch.yml'
+if (Test-Path -LiteralPath $patchSrc) {
+  $patchMine = Get-TrackedText $patchSrc
+  $patchRoots = Get-SyncRoots $DshHome $AppRoot $WorkspaceHome
+  $part = Get-PatchPartition $patchMine.Text
+  $machineText = Join-PatchText $part.Preamble $part.Machine ''
+  $sharedText = Get-SharedPatchText $part.Shared
+  $writePart = {
+    param($rel, $text, $bom)
+    if (-not $text) { return }
+    $dst = Join-Path $RepoRoot $rel
+    $tokenText = ConvertTo-TokenText $text $patchRoots
+    if (Test-Path -LiteralPath $dst) {
+      if ((Get-RepoText $dst) -ceq $tokenText) { Say ("  =  " + $rel + "（无变化）"); return }
+    }
+    $dir = Split-Path -Parent $dst
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [IO.File]::WriteAllText($dst, $tokenText, (New-Object Text.UTF8Encoding($bom, $false)))
+    $changed.Add($rel) | Out-Null
+    Ok ("更新 " + $rel)
+  }
+  & $writePart 'profile\cordis.patch.yml' $machineText $patchMine.Bom
+  & $writePart 'profile\models.yml' $sharedText $patchMine.Bom
+}
+elseif (Test-Path -LiteralPath (Join-Path $RepoRoot 'profile\cordis.patch.yml')) {
+  Warn "本机缺少 profile\cordis.patch.yml，仓库里保留的是上一次的副本（该机器 apply 时会把它铺过来）"
+}
+foreach ($f in @('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml')) {
   $src = Join-Path $ProfileDir $f
   # 这 4 个文件里会有「本机绝对路径」（实测 cordis.patch.yml 里 path: C:\Users\<user>\bin\pwsh7.cmd）。
   # 原样拷会把那台机器的路径搬到另一台，那边没有这个文件 → 工具起不来。

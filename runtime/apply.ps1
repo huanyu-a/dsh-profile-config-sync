@@ -854,7 +854,27 @@ if (-not $SkipWorkspace) {
 # ---------- 2. 铺 profile 配置（把 {{APP_ROOT}} 展开成本机客户端路径） ----------
 $appRootFwd = ($AppRoot -replace '\\', '/').TrimEnd('/')
 if (Test-SyncGroupEnabled $Scope 'profile') {
-foreach ($f in @('cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
+# cordis.patch.yml：机器条目取仓库那份，模型条目取共享区 profile\models.yml（整份覆盖，不做并集）。
+# 与 Node 侧 apply 同语义。共享区缺失时保留本机模型条目，别把本机模型清空。
+$patchRepo = Join-Path $RepoRoot 'profile\cordis.patch.yml'
+$sharedRepo = Join-Path $RepoRoot 'profile\models.yml'
+$patchDst = Join-Path $ProfileDir 'cordis.patch.yml'
+if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)) {
+  $machineRaw = ''
+  if (Test-Path -LiteralPath $patchRepo) { $machineRaw = Expand-AllTokens (Read-TextPreserveBom $patchRepo) $appRootFwd }
+  elseif (Test-Path -LiteralPath $patchDst) { $machineRaw = Read-TextPreserveBom $patchDst }
+  $part = Get-PatchPartition $machineRaw
+  $sharedRaw = ''
+  if (Test-Path -LiteralPath $sharedRepo) { $sharedRaw = Expand-AllTokens (Read-TextPreserveBom $sharedRepo) $appRootFwd }
+  if (-not $sharedRaw.Trim()) { $sharedRaw = Get-SharedPatchText $part.Shared }
+  $merged = Join-PatchText $part.Preamble $part.Machine $sharedRaw
+  if ($merged -match '\{\{[A-Za-z_]+(:[A-Za-z0-9_.\-]+)?\}\}') {
+    Die "展开占位符失败：cordis.patch.yml 里仍有未展开的占位符（-AppRoot=$AppRoot）"
+  }
+  Write-TextPreserveBom $patchDst $merged
+  Ok "已写入 cordis.patch.yml（模型段按共享区覆盖）"
+}
+foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
   $src = Join-Path $RepoRoot "profile\$f"
   if (-not (Test-Path -LiteralPath $src)) { Warn "仓库里没有 profile\$f，跳过"; continue }
   # 必须读→替换→写。直接 Copy-Item 会把仓库里的 {{APP_ROOT}} 或别的机器的盘符原样带过来，
@@ -869,7 +889,7 @@ foreach ($f in @('cordis.yml', 'cordis.patch.yml', 'pnpm-workspace.yaml', 'pnpm-
   }
   Write-TextPreserveBom (Join-Path $ProfileDir $f) $raw
 }
-Ok "已写入 cordis.yml / cordis.patch.yml / pnpm-workspace.yaml / pnpm-lock.yaml（路径指向 $appRootFwd）"
+Ok "已写入 cordis.yml / pnpm-workspace.yaml / pnpm-lock.yaml（路径指向 $appRootFwd）"
 
 $pkgRaw = Expand-AllTokens (Read-TextPreserveBom (Join-Path $RepoRoot 'profile\package.json')) $appRootFwd
 

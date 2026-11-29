@@ -1464,6 +1464,36 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
     check('apply 用共享段覆盖本机模型条目；共享区为空时不清空本机模型',
       /if \(!sharedRaw\.trim\(\)\) sharedRaw = parts\.shared/.test(engSrc2),
       '共享区缺失时会把本机模型清空')
+
+    // 跨引擎对齐：Windows 走 PowerShell，只改 Node 等于没改（0.7.5 deleteCloud、
+    // 0.8.0 模型共享都吃过这个亏 —— 实测 Windows 推送后云端没有 profile/models.yml）。
+    const commonPs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'dsh-sync-common.ps1'), 'utf8')
+    const capPs2 = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'capture.ps1'), 'utf8')
+    const appPs2 = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'apply.ps1'), 'utf8')
+    check('PS 侧有同名的拆分/合并函数（跨引擎必须对齐）',
+      /function Split-PatchEntries/.test(commonPs) && /function Get-PatchPartition/.test(commonPs)
+      && /function Join-PatchText/.test(commonPs) && /function Get-SharedPatchText/.test(commonPs),
+      'PS 侧缺拆分/合并函数：Windows 推送不会产出共享模型段')
+    check('PS 共享 id 名单与 Node 一致',
+      /\$Script:SharedPatchIds = @\('llm-pi-ai', 'agent-default-model'\)/.test(commonPs)
+      && /\$Script:SharedPatchRel = 'profile\\models\.yml'/.test(commonPs),
+      '两边名单不一致会导致一端共享一端分区')
+    check('PS capture 把模型段写进 profile\\models.yml',
+      /& \$writePart 'profile\\models\.yml' \$sharedText/.test(capPs2)
+      && /& \$writePart 'profile\\cordis\.patch\.yml' \$machineText/.test(capPs2),
+      'PS capture 仍整份写 patch')
+    check('PS capture 的 4 文件循环里不再重复处理 cordis.patch.yml',
+      /foreach \(\$f in @\('pnpm-lock\.yaml', 'pnpm-workspace\.yaml', 'cordis\.yml'\)\)/.test(capPs2),
+      'patch 被写两遍：后一遍会用整份覆盖掉拆分结果')
+    check('PS apply 合并共享段，且共享区为空时保留本机模型',
+      /Get-SharedPatchText \$part\.Shared/.test(appPs2) && /模型段按共享区覆盖/.test(appPs2),
+      'PS apply 仍整份铺 patch 或会清空本机模型')
+    check('PS apply 的 4 文件循环里不再重复铺 cordis.patch.yml',
+      /foreach \(\$f in @\('cordis\.yml', 'pnpm-workspace\.yaml', 'pnpm-lock\.yaml'\)\)/.test(appPs2),
+      'patch 被铺两遍：合并结果会被整份覆盖')
+    check('PS 合并后仍做占位符残留校验（不能把裸 {{ROOT:*}} 写进本机）',
+      /\$merged -match/.test(appPs2) && /展开占位符失败：cordis\.patch\.yml/.test(appPs2),
+      '合并路径漏了占位符校验')
   }
   check('apply.ps1 覆盖本机配置前比对并写覆盖清单',
     /\$overwriteItems/.test(app)

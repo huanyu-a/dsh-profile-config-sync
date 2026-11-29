@@ -1632,3 +1632,64 @@ function Test-ContractStale($Doc, [string]$HostVer) {
   if (($repoVer -match '-') -and ($HostVer -notmatch '-')) { return $true }
   return $false
 }
+
+# ── cordis.patch.yml 按条目拆：模型段跨机器共享，其余按平台各自独立 ──
+# 与 Node 侧 sync-engine.mjs 的 partitionPatch / composePatch 同语义（跨引擎必须对齐：
+# 0.7.5 的 deleteCloud、0.8.0 的模型共享都吃过「只改一边」的亏）。
+# 背景：patch 是混合文件 —— 模型 provider / model 清单 / 默认模型跨机器该一致，
+# shell 路由与可执行体路径必须各机器独立。整份分区会把模型也隔开（Windows 7 个 provider
+# 对 Mac 3 个，拉取永远拿不到对方的模型）。
+$Script:SharedPatchIds = @('llm-pi-ai', 'agent-default-model')
+$Script:SharedPatchRel = 'profile\models.yml'
+
+# 按行首 "- id:" 切块（不引 YAML 解析器：patch 就是顶层列表，缩进里的 model 条目不是边界）。
+# 返回 @{ Preamble = <头部注释>; Entries = @(@{ Id; Text }, ...) }
+function Split-PatchEntries([string]$Text) {
+  $lines = ($Text -replace "`r`n", "`n") -split "`n"
+  $preamble = New-Object Collections.Generic.List[string]
+  $entries = New-Object Collections.Generic.List[object]
+  $curId = $null
+  $cur = New-Object Collections.Generic.List[string]
+  foreach ($line in $lines) {
+    if ($line -match '^- id:\s*(.+?)\s*$') {
+      if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = ($cur -join "`n") }) }
+      $curId = $Matches[1]
+      $cur = New-Object Collections.Generic.List[string]
+      $cur.Add($line)
+    } elseif ($null -ne $curId) { $cur.Add($line) }
+    else { $preamble.Add($line) }
+  }
+  if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = ($cur -join "`n") }) }
+  return @{ Preamble = ($preamble -join "`n"); Entries = $entries }
+}
+
+function Get-PatchPartition([string]$Text) {
+  $split = Split-PatchEntries $Text
+  $shared = New-Object Collections.Generic.List[object]
+  $machine = New-Object Collections.Generic.List[object]
+  foreach ($e in $split.Entries) {
+    if ($Script:SharedPatchIds -contains $e.Id) { $shared.Add($e) } else { $machine.Add($e) }
+  }
+  return @{ Preamble = $split.Preamble; Shared = $shared; Machine = $machine }
+}
+
+# 拼回一份 patch：机器条目在前（保持本机顺序），共享段追加在后（后写的生效）。
+function Join-PatchText([string]$Preamble, $MachineEntries, [string]$SharedText) {
+  $parts = New-Object Collections.Generic.List[string]
+  $head = ([string]$Preamble).Trim()
+  if ($head) { $parts.Add($head) }
+  foreach ($e in $MachineEntries) {
+    $t = ([string]$e.Text) -replace '\s+$', ''
+    if ($t) { $parts.Add($t) }
+  }
+  $shared = ([string]$SharedText).Trim()
+  if ($shared) { $parts.Add($shared) }
+  return (($parts -join "`n`n") + "`n")
+}
+
+function Get-SharedPatchText($SharedEntries) {
+  $texts = New-Object Collections.Generic.List[string]
+  foreach ($e in $SharedEntries) { $texts.Add([string]$e.Text) }
+  if ($texts.Count -eq 0) { return '' }
+  return (($texts -join "`n`n") + "`n")
+}
