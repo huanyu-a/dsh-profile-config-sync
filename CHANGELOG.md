@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.2](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.1...v0.8.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **sync:** 被占用文件不再中断推送 + 低版本更新器死锁提示 + 拆分幂等（issue [#17](https://github.com/huanyu-a/dsh-profile-config-sync/issues/17) / [#16](https://github.com/huanyu-a/dsh-profile-config-sync/issues/16)） ([0ceba6d](https://github.com/huanyu-a/dsh-profile-config-sync/commit/0ceba6dc2f36d5739605f10b0fd790e13cda07cf))
+
 ## [0.8.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.0...v0.8.1) (2026-11-29)
 
 
