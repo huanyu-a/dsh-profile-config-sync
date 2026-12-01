@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.3](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.2...v0.8.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **sync:** 后台推送可叫停 + 解除遗留同步占用 + 反馈附件能显示（issue [#21](https://github.com/huanyu-a/dsh-profile-config-sync/issues/21) / [#17](https://github.com/huanyu-a/dsh-profile-config-sync/issues/17) 追问 / [#22](https://github.com/huanyu-a/dsh-profile-config-sync/issues/22)） ([49aca55](https://github.com/huanyu-a/dsh-profile-config-sync/commit/49aca5522fff9dabea392b4096869358cd680f14))
+
 ## [0.8.2](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.1...v0.8.2) (2026-11-29)
 
 
