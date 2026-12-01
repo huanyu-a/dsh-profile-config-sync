@@ -1784,6 +1784,66 @@ console.log('== 跨机路径占位符与问题反馈 ==')
       && (cli3.match(/\+ legacyHint/g) || []).length >= 2,
       '低版本用户看不到破局办法')
   }
+
+  // ── issue #21：后台推送必须能叫停 ──
+  // 实测：上传卡在 429 限流重试（3/8306、已耗时 3537s），面板只有一个禁用的「后台推送中…」，
+  // 用户没有任何停止手段，只能等它跑完或杀掉整个 DSH。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const idx4 = readFileSync(join(selfDir, '..', 'index.js'), 'utf8')
+    const cli4 = readFileSync(join(selfDir, '..', 'client.js'), 'utf8')
+    check('host 留着后台推送的子进程句柄（不留就无从叫停）',
+      /let livePushChild = null/.test(idx4) && /livePushChild = child/.test(idx4),
+      '没记子进程句柄')
+    check('cancelLivePush 杀整棵进程树（Windows 用 taskkill /T，只杀父进程会留孤儿继续上传）',
+      /function cancelLivePush\([\s\S]*?taskkill[\s\S]*?'\/T', '\/F'/.test(idx4)
+      && /child\.kill\('SIGTERM'\)[\s\S]*?SIGKILL/.test(idx4),
+      '取消只杀父进程或没有 POSIX 兜底')
+    check('停止后状态立刻放开，且标成 stopped 而不是 error',
+      /livePushCancelled \? 'stopped'/.test(idx4) && /cancelled: livePushCancelled/.test(idx4),
+      '停止被当成失败，或按钮还卡着')
+    check('push-cancel 路由存在',
+      /if \(action === 'push-cancel'\)/.test(idx4),
+      '面板没有可调用的停止入口')
+    check('client 正在推送时给出可点的「停止推送」',
+      /liveRunning\s*\n?\s*\? h\('button'/.test(cli4) && /act\('push-cancel'\)/.test(cli4),
+      '推送中仍然只有禁用按钮')
+    check('client 对 push-cancel 单独处理（通用 cancelled 分支会显示错文案且不刷新状态）',
+      /if \(action === 'push-cancel'\) \{[\s\S]*?setLiveLocal\(body\.livePush\)/.test(cli4),
+      'push-cancel 落进通用 cancelled 分支')
+    // issue #17 追问：重启 DSH 后新进程没有旧 child 句柄，那把命名互斥仍被遗留 powershell 占着，
+    // 之后每次推送都回「跳过：另一个同步动作正在进行」—— 必须能清掉遗留进程。
+    check('force 时清掉遗留同步进程（重启后仍被占用的那把锁）',
+      /function killOrphanSyncProcesses\(dshHome\)/.test(idx4)
+      && /if \(force\) \{[\s\S]*?killOrphanSyncProcesses\(dshHome\)/.test(idx4),
+      '只能停本进程的推送，遗留占用无从解除')
+    check('遗留进程判据收紧：同步脚本名 + 同一个 -DshHome（不误杀别的 powershell）',
+      /scriptRe\.test\(cmd\)/.test(idx4) && /cmd\.toLowerCase\(\)\.includes\(home\.toLowerCase\(\)\)/.test(idx4),
+      '判据太宽会杀掉用户自己开的进程')
+    check('client 在「跳过」状态给出解除占用入口',
+      /liveLocal\.skipped/.test(cli4) && /act\('push-cancel', \{ force: true \}\)/.test(cli4),
+      '被占用时用户没有可点的出路')
+  }
+
+  // ── issue #22：附件在 GitHub 页面不显示 ──
+  // 实测：草稿 release 的 asset 地址 /releases/download/untagged-<hash>/<name>
+  // 匿名与带令牌都 404 → 正文里的 ![](url) 永远是裂图。已发布后 tag 版地址匿名 200。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const idx5 = readFileSync(join(selfDir, '..', 'index.js'), 'utf8')
+    check('附件 release 建成已发布（草稿的 asset 地址任何人都取不到）',
+      /draft: false,\s*\n\s*prerelease: true,/.test(idx5),
+      '仍建草稿 release：图片在页面上永远裂')
+    check('存量草稿会被就地转成已发布（老附件也能打开）',
+      /if \(found\.json\.draft === true\)/.test(idx5) && /method: 'PATCH', token, body: \{ draft: false, prerelease: true \}/.test(idx5),
+      '老版本建的草稿没人管')
+    check('引用改写成 tag 版规范地址（存量 untagged 地址永久 404）',
+      /releases\\\/download\\\/feedback-assets\//.test(idx5) || idx5.includes("'/releases/download/feedback-assets/'"),
+      '仍直接引用 browser_download_url')
+    check('附件没传上去时正文里留痕（网页上看不出「本来有图」）',
+      /附件未上传 \/ attachments not uploaded/.test(idx5),
+      '附件失败只回给面板，issue 正文无痕')
+  }
   check('跨站请求被拒（roots）', await (async () => {
     const r = await call('/config-sync/roots', {
       method: 'POST',
@@ -2630,10 +2690,13 @@ console.log('== 0.6.48：WebDAV User-Agent + 可诊断失败 + 反馈附件（is
     && idxSrc.includes('`/repos/${repo}/releases`')
     && !idxSrc.includes('`/repos/${repo}/uploads`'),
     'index.js 未走 release assets 接口')
-  check('附件挂在一个草稿 release 上（不出现在 Releases 页面）',
-    idxSrc.includes('draft: true')
+  // 0.8.3（issue #22）：草稿 release 的 asset 地址匿名/带令牌都 404，图片在页面上永远是裂图。
+  // 改成已发布 + prerelease：tag 版地址匿名可取，且不会被当成 Latest。
+  check('附件挂在 feedback-assets release 上，且是已发布的 prerelease（草稿地址取不到）',
+    idxSrc.includes('draft: false')
+    && idxSrc.includes('prerelease: true')
     && idxSrc.includes('feedback-assets'),
-    'index.js 没用草稿 release 存附件')
+    'index.js 仍用草稿 release 存附件：图片在 GitHub 页面不显示')
   check('upload_url 的 {?name,label} 整段被替换成真实查询串',
     idxSrc.includes('replace(/\\{\\?[^}]*\\}/g, \'\')')
     && idxSrc.includes("'name=' + encodeURIComponent(safe)"),

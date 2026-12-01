@@ -2487,6 +2487,19 @@ window.__ModuleLoader__.load({
         try {
           // 0.6.49：走 autoFetch —— 需要确认时在面板里问，不再依赖宿主弹的原生框
           const body = await autoFetch({ action, ...(extra || {}) })
+          // push-cancel 自己也回 cancelled:true，但语义是「推送已停止」而不是「这次操作被用户撤销」，
+          // 必须在通用分支之前处理：否则面板既不刷新推送状态、还会显示一句含义不对的「已取消」。
+          if (action === 'push-cancel') {
+            if (body && body.livePush) setLiveLocal(body.livePush)
+            setMsg(body && body.ok
+              ? (body.orphans
+                ? M(`已清掉 ${body.orphans} 个遗留的同步进程，现在可以重新推送`, `Cleared ${body.orphans} leftover sync process(es) — you can push again`)
+                : M('已停止后台推送；已传上去的文件留在云端，下次推送接着传', 'Background push stopped; uploaded files stay in the cloud and the next push resumes'))
+              : M((body && body.error) || '当前没有正在跑的后台推送', 'No background push is running'))
+            if (typeof props.onSaved === 'function') props.onSaved({ silent: true })
+            setBusy('')
+            return
+          }
           if (body && body.cancelled) { setBusy(''); setMsg(M('已取消', 'Cancelled')); return }
           if (action === 'check') {
             const d = body.drift
@@ -2633,6 +2646,28 @@ window.__ModuleLoader__.load({
               : (initMode
                 ? M('初始化推送（不关 DSH）', 'Initialize push (keep DSH open)')
                 : M('立即推送（不关 DSH）', 'Push now (keep DSH open)')))),
+          // issue #21：上传卡在 429 限流重试时，原来只有一个禁用按钮，用户没法叫停。
+          // 正在跑就给一个明确可点的「停止推送」，杀掉整棵进程树，已传的文件留在云端。
+          // 上一次推送因互斥被跳过时，给一个「解除同步占用」：清掉上次会话遗留的同步进程。
+          // 不给这个入口，用户只能重启机器（实测 issue #17 追问）。
+          (!liveRunning && liveLocal && liveLocal.skipped)
+            ? h('button', {
+              type: 'button',
+              style: S.btn,
+              disabled: busy === 'push-cancel',
+              title: M('清掉上一次会话遗留、仍占着同步互斥的进程（只认本 DSH 目录的同步脚本）', 'Kill leftover sync processes from a previous session that still hold the sync mutex (only this DSH home)'),
+              onClick: () => act('push-cancel', { force: true }),
+            }, busy === 'push-cancel' ? M('正在清理…', 'Clearing…') : M('解除同步占用', 'Clear sync lock'))
+            : null,
+          liveRunning
+            ? h('button', {
+              type: 'button',
+              style: S.btn,
+              disabled: busy === 'push-cancel',
+              title: M('停止这次后台推送（已传上去的文件留在云端，下次推送接着传）', 'Stop this background push (uploaded files stay in the cloud; the next push resumes)'),
+              onClick: () => act('push-cancel'),
+            }, busy === 'push-cancel' ? M('正在停止…', 'Stopping…') : M('停止推送', 'Stop push'))
+            : null,
           h('button', {
             type: 'button',
             style: (pushAllowed && !liveRunning) ? S.btn : { ...S.btn, opacity: 0.5, cursor: 'not-allowed' },

@@ -4738,6 +4738,108 @@ async function ensurePushAllowed(repo, settings) {
   }
 }
 
+// 后台推送的子进程句柄与「用户要求停止」标记。
+// 为什么必须留着句柄：面板原来只有一个禁用的「后台推送中…」按钮，上传卡在 429 限流
+// 重试（实测 issue #21：3/8306、已耗时 3537s、失败 3）时用户没有任何办法叫停，
+// 只能等它自己跑完或杀掉整个 DSH。
+let livePushChild = null
+let livePushCancelled = false
+
+/**
+ * 停止正在跑的后台推送（issue #21）。
+ *
+ * 为什么杀「树」而不是只杀 child：Windows 上 child 是 powershell，它再派生 git / 上传子进程；
+ * 只 kill 父进程会留下孤儿继续往云端传，面板显示已停但流量还在跑。所以 win32 用 taskkill /T /F。
+ * POSIX 上 child 不是 detached，没有独立进程组，先 SIGTERM 再补 SIGKILL。
+ *
+ * 状态立刻置为「已停止」，不等进程真的退出 —— 否则按钮还要卡一会儿，用户会以为没生效。
+ * 已经传上去的文件不回滚：WebDAV 上传是逐文件的，下次推送会跳过已存在且一致的文件接着传。
+ */
+/**
+ * 清掉遗留的同步进程（issue #17 追问 / #21）。
+ *
+ * 为什么需要：同步互斥是 Windows 命名 Mutex（POSIX 上是本进程内的 child），
+ * 上一次会话里卡死的 powershell 即使 DSH 重启也还活着、还占着锁 ——
+ * 新进程没有它的句柄，面板于是永远显示「跳过：另一个同步动作正在进行」。
+ *
+ * 判据故意收紧：命令行里必须同时出现本插件的同步脚本名与**同一个 -DshHome**，
+ * 免得把用户自己开的 powershell / 别的 DSH 目录的同步一起杀掉。
+ */
+function killOrphanSyncProcesses(dshHome) {
+  const home = String(dshHome || '')
+  const pids = []
+  let listing = ''
+  try {
+    listing = IS_WIN
+      ? execFileSync('powershell.exe', ['-NoProfile', '-Command',
+        'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.CommandLine)" }'],
+        { encoding: 'utf8', windowsHide: true, timeout: 20000 })
+      : execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 10000 })
+  } catch { return { killed: 0, pids } }
+  const scriptRe = /(sync\.ps1|capture\.ps1|apply\.ps1|post-exit\.ps1|sync-engine\.mjs|post-exit\.mjs)/i
+  for (const line of String(listing).split(/\r?\n/)) {
+    const m = IS_WIN ? /^(\d+)\t(.*)$/.exec(line) : /^\s*(\d+)\s+(.*)$/.exec(line)
+    if (!m) continue
+    const pid = Number(m[1])
+    const cmd = m[2] || ''
+    if (!pid || pid === process.pid) continue
+    if (!scriptRe.test(cmd)) continue
+    // 同一个 DSH 目录才算「占着我们要用的那把锁」
+    if (home && !cmd.toLowerCase().includes(home.toLowerCase())) continue
+    if (!home && !/-DshHome/i.test(cmd)) continue
+    pids.push(pid)
+  }
+  let killed = 0
+  for (const pid of pids) {
+    try {
+      if (IS_WIN) execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 10000, stdio: 'ignore' })
+      else process.kill(pid, 'SIGKILL')
+      killed++
+    } catch { /* 已经自己退出了 */ }
+  }
+  return { killed, pids }
+}
+
+function cancelLivePush({ force = false, dshHome = '' } = {}) {
+  if (!autoState.livePush.running) {
+    // 本进程没有在跑的推送，但同步互斥可能被**上一次会话遗留的进程**占着：
+    // 重启 DSH 后 livePushChild 是 null，那把 Windows 命名互斥仍被孤儿 powershell 持有，
+    // 于是之后每次推送都回「跳过：另一个同步动作正在进行」（实测 issue #17 追问 + #21）。
+    // force 时去扫这些遗留进程并清掉，否则用户只能重启机器。
+    if (force) {
+      const r = killOrphanSyncProcesses(dshHome)
+      return { ok: r.killed > 0, orphans: r.killed, pids: r.pids, error: r.killed ? '' : t('没有找到占用同步的遗留进程；如果仍提示占用，请完全退出 DSH（含托盘）后重试', 'No leftover sync process found; if it still reports busy, fully quit DSH (including the tray) and retry') }
+    }
+    return { ok: false, error: t('当前没有正在跑的后台推送', 'No background push is running') }
+  }
+  livePushCancelled = true
+  const child = livePushChild
+  const pid = child && child.pid
+  let killed = false
+  if (pid) {
+    if (IS_WIN) {
+      try {
+        execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 10000 }, () => { })
+        killed = true
+      } catch { /* 杀不掉也要把状态放开，下面 SIGKILL 兜底 */ }
+    }
+    if (!killed) {
+      try { child.kill('SIGTERM'); killed = true } catch { }
+      setTimeout(() => { try { child.kill('SIGKILL') } catch { } }, 1500)
+    }
+  }
+  autoState.livePush = {
+    ...autoState.livePush,
+    running: false,
+    finishedAt: Date.now(),
+    ok: false,
+    phase: 'stopped',
+    cancelled: true,
+    message: t('已停止推送（你点了停止）；已传上去的文件留在云端，下次推送会接着传', 'Push stopped by you; files already uploaded stay in the cloud and the next push resumes'),
+  }
+  return { ok: true, cancelled: true, pid: pid || 0 }
+}
+
 function startLivePush({ repo, dshHome, appRoot, settings }) {
   if (autoState.livePush.running) {
     return { alreadyRunning: true, livePush: { ...autoState.livePush } }
@@ -4878,6 +4980,7 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
   }
 
   const finish = (ok, errText, opts = {}) => langStore.run(reqLang, async () => {
+    livePushChild = null
     clearWebdavProbeCache()
     if (ok) {
       try {
@@ -4903,8 +5006,10 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
       running: false,
       finishedAt: Date.now(),
       ok,
-      phase: ok ? 'done' : 'error',
-      message: opts.skipped
+      phase: livePushCancelled ? 'stopped' : (ok ? 'done' : 'error'),
+      message: livePushCancelled
+        ? t('已停止推送（你点了停止）；已传上去的文件留在云端，下次推送会接着传', 'Push stopped by you; files already uploaded stay in the cloud and the next push resumes')
+        : opts.skipped
         ? t('跳过：另一个同步动作正在进行（不是故障）', 'Skipped: another sync is already running (not a failure)')
         : ok
           ? (initPush
@@ -4912,10 +5017,13 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
             : t('推送完成（未关闭 DSH）', 'Push completed (DSH stayed open)'))
           : (errText || t('推送失败，详见日志', 'Push failed — see log')),
       skipped: Boolean(opts.skipped),
+      cancelled: livePushCancelled,
     }
   })
 
   const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  livePushChild = child
+  livePushCancelled = false
   child.stdout.on('data', (c) => appendLog(c, false))
   child.stderr.on('data', (c) => appendLog(c, true))
   child.once('error', (e) => {
@@ -5069,6 +5177,13 @@ async function handleAuto(req, res, config) {
       await ensurePushAllowed(repo, settings)
       const started = startLivePush({ repo, dshHome, appRoot, settings })
       sendJson(res, 200, { ok: true, action, ...started })
+      return
+    }
+
+    // 停止后台推送（issue #21：上传卡在 429 限流重试时，面板原来没有任何叫停手段）
+    if (action === 'push-cancel') {
+      const r = cancelLivePush({ force: body.force === true, dshHome })
+      sendJson(res, 200, { ok: r.ok, action, ...r, livePush: { ...autoState.livePush } })
       return
     }
 
@@ -6253,9 +6368,13 @@ function feedbackAttachMime(name) {
 
 /** Markdown 引用：图片用 ![]()，其它（视频/日志）用普通链接，点开是下载/播放。 */
 function feedbackAttachMarkdown(item) {
-  const url = String((item && item.url) || '')
+  let url = String((item && item.url) || '')
   const name = String((item && item.name) || 'attachment').replace(/([\[\]])/g, '\\$1')
   if (!url) return ''
+  // 草稿时期存下来的地址是 /releases/download/untagged-<hash>/<file>，那条路径永久 404。
+  // 统一改写成 tag 版规范地址（文件名沿用 GitHub 自己规范化后的那一段，别拿原始中文名去拼）。
+  const m = /\/releases\/download\/[^/]+\/(.+)$/.exec(url)
+  if (m) url = url.slice(0, url.indexOf('/releases/download/')) + '/releases/download/feedback-assets/' + m[1]
   return /^image\//.test(String((item && item.type) || '')) ? `![${name}](${url})` : `- [${name}](${url})`
 }
 
@@ -6268,8 +6387,15 @@ function feedbackAttachMarkdown(item) {
  * 找（或建）一个用来挂反馈附件的 release。
  *
  * GitHub 只有 release 有 asset 接口，Issue 没有。先按 tag `feedback-assets` 找；
- * 找不到就建一个**草稿** release（draft=true）：它不会出现在 Releases 页面、
- * 不会被搜索引擎收录，但知道链接的人打得开 —— 反馈附件本来就不该公开发布。
+ * 找不到就建一个**已发布**的 release（draft=false + prerelease=true）。
+ *
+ * 为什么不能再用草稿（issue #22 实测）：草稿 release 的 asset 下载地址形如
+ * `/releases/download/untagged-<hash>/<name>`，**匿名和带令牌都返回 404** ——
+ * 于是 Issue 正文里的 ![](url) 在 GitHub 页面上永远是一张裂图。
+ * 已发布之后地址变成 `/releases/download/feedback-assets/<name>`，匿名可取（302 → CDN 200），
+ * 且 github.com 自家地址不走 camo 代理，页面直接渲染。
+ * 标 prerelease=true：不会被当成 Latest，也不参与 release-please 的版本序列。
+ * 仓库本身是公开的，Issue 内容也公开，附件跟着公开是一致的；真正的私密内容不该往反馈里贴。
  *
  * 缓存到进程内存里：一次反馈最多 4 个附件，不该为每个文件都去查一遍。
  */
@@ -6281,7 +6407,13 @@ async function feedbackAssetRelease(repo, token) {
   const tag = 'feedback-assets'
   const found = await ghApi(`/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { token })
   if (found.ok && found.json && found.json.id) {
-    const r = { id: found.json.id, uploadUrl: String(found.json.upload_url || '') }
+    // 老版本建的草稿要就地转成已发布，否则那批 asset 仍然 404（issue #22 的存量修复）
+    if (found.json.draft === true) {
+      await ghApi(`/repos/${repo}/releases/${found.json.id}`, {
+        method: 'PATCH', token, body: { draft: false, prerelease: true }, timeoutMs: 20000,
+      })
+    }
+    const r = { id: found.json.id, uploadUrl: String(found.json.upload_url || ''), tag }
     feedbackReleaseCache.set(repo, r)
     return r
   }
@@ -6292,16 +6424,16 @@ async function feedbackAssetRelease(repo, token) {
     body: {
       tag_name: tag,
       name: 'feedback-assets',
-      body: 'Draft release holding the attachments of GitHub Issues in this repository. Created automatically by dsh-profile-config-sync; not published on purpose.',
-      draft: true,
-      prerelease: false,
+      body: 'Holds the image / video attachments of GitHub Issues in this repository. Created automatically by dsh-profile-config-sync. Marked pre-release so it never becomes "Latest".',
+      draft: false,
+      prerelease: true,
     },
     timeoutMs: 20000,
   })
   if (!created.ok || !created.json || !created.json.id) {
     return { error: `${created.status} ${String((created.json && created.json.message) || '').slice(0, 160) || '建不了存放附件的 release'}` }
   }
-  const r = { id: created.json.id, uploadUrl: String(created.json.upload_url || '') }
+  const r = { id: created.json.id, uploadUrl: String(created.json.upload_url || ''), tag }
   feedbackReleaseCache.set(repo, r)
   return r
 }
@@ -6356,18 +6488,22 @@ async function uploadFeedbackAsset(repo, token, name, buf, mime) {
  * 正文 = 用户写的 + 附件引用 + 环境块（环境块永远在最后一段）。
  * 有附件时附件在前、环境块在后；没附件时就是原来的形状，老行为一个字节都不变。
  */
-function issueBodyWithAttachments(text, config, attachments) {
+function issueBodyWithAttachments(text, config, attachments, attachErrors = []) {
   const base = String(text || '').trim()
   const refs = (attachments || []).map(feedbackAttachMarkdown).filter(Boolean)
-  const withRefs = refs.length ? `${base}${base ? '\n\n' : ''}### 附件 / Attachments\n${refs.join('\n')}\n` : base
+  let withRefs = refs.length ? `${base}${base ? '\n\n' : ''}### 附件 / Attachments\n${refs.join('\n')}\n` : base
+  // 有附件没传上去就在正文里写明：网页上只看得到正文，静默丢掉会让人以为「图本来就没带」
+  if (Array.isArray(attachErrors) && attachErrors.length) {
+    withRefs += `${withRefs ? '\n' : ''}> 附件未上传 / attachments not uploaded: ${attachErrors.join('; ')}\n`
+  }
   return issueBodyOf(withRefs, config)
 }
 
-async function createIssue(repo, token, title, text, config, attachments = []) {
+async function createIssue(repo, token, title, text, config, attachments = [], attachErrors = []) {
   return ghApi(`/repos/${repo}/issues`, {
     method: 'POST',
     token,
-    body: { title, body: issueBodyWithAttachments(text, config, attachments), labels: [GH_FEEDBACK_LABEL] },
+    body: { title, body: issueBodyWithAttachments(text, config, attachments, attachErrors), labels: [GH_FEEDBACK_LABEL] },
   })
 }
 
@@ -6926,7 +7062,7 @@ async function handleFeedback(req, res, config) {
       else attachErrors.push(`${a.name}: ${r.error}`)
     }
 
-    const r = await createIssue(g.repo, g.token, title, text, config, uploaded)
+    const r = await createIssue(g.repo, g.token, title, text, config, uploaded, attachErrors)
     if (r.ok && r.json) {
       sendJson(res, 200, {
         ok: true,
