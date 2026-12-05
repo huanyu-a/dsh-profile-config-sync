@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.6](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.5...v0.8.6) (2026-12-05)
+
+
+### Bug Fixes
+
+* **auto:** 补完 0.7.6 只修一半的那条 —— 自动复查循环不再沿用加载时的旧设置 ([2f311aa](https://github.com/huanyu-a/dsh-profile-config-sync/commit/2f311aacc9bcf9fc9800a0ac06ecebe0d1b47f8c))
+
 ## [0.8.5](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.4...v0.8.5) (2026-12-05)
 
 
