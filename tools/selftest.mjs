@@ -1825,6 +1825,60 @@ console.log('== 跨机路径占位符与问题反馈 ==')
       '被占用时用户没有可点的出路')
   }
 
+  // ── 0.7.6 只修了一半的那条：自动复查循环沿用加载时的旧设置 ──
+  // scheduleAutoStart 在插件加载时读一次 settings，run() 闭包一直用那份旧值：
+  // 用户关掉「退出时自动推送」后，每 2 分钟的复查照旧按旧值排队推送。
+  // 另有一处：启动时两个开关都关 → 直接 return，之后打开开关也不会起循环，要重启才生效。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const idx7 = readFileSync(join(selfDir, '..', 'index.js'), 'utf8')
+    check('run() 每轮重读设置（不再沿用加载时的旧值）',
+      /const run = async \(\) => \{[\s\S]{0,400}?const settings = readSettings\(dshHome\)/.test(idx7),
+      'run 仍用闭包里的旧 settings')
+    check('两个开关都关时停掉循环（不空转，也不再按旧值排队）',
+      /if \(!settings\.autoPull && !settings\.autoPush\) \{[\s\S]{0,200}?stopAutoLoop\(\)/.test(idx7),
+      '关掉开关后循环仍在跑')
+    check('从全关变成开一个时重新起循环（不必重启客户端）',
+      /\(!before\.autoPull && !before\.autoPush\) && \(autoPull \|\| autoPush\)/.test(idx7)
+      && /scheduleAutoStart\(config\)/.test(idx7),
+      '打开开关后要重启才生效')
+
+    // 真行为验证：用环境变量把首检/复查间隔压到几百毫秒，跑一遍 开→关→再开
+    const prevFirst = process.env.DSH_SYNC_AUTO_FIRST_MS
+    const prevRecheck = process.env.DSH_SYNC_AUTO_RECHECK_MS
+    process.env.DSH_SYNC_AUTO_FIRST_MS = '150'
+    process.env.DSH_SYNC_AUTO_RECHECK_MS = '250'
+    const loopHome = mkdtempSync(join(tmpdir(), 'dsh-loop-'))
+    try {
+      const sf = join(loopHome, 'dsh-config-sync.json')
+      writeFileSync(sf, JSON.stringify({ autoPull: false, autoPush: true }), 'utf8')
+      const mod7 = await import(pathToFileURL(join(selfDir, '..', 'index.js')).href)
+      const cfg7 = { profileName: 'desktop', dshHome: loopHome, repoPath: join(loopHome, 'repo') }
+      const routes7 = new Map()
+      await mod7.apply({ inject: (n, cb) => cb({ effect: (f) => f(), webServer: { register: (r) => { routes7.set(r.path, r.handler); return () => {} } }, logger: { warn() {}, info() {} } }) }, cfg7)
+      const nap = (ms) => new Promise((r) => setTimeout(r, ms))
+      await nap(600)
+      const runningWhenOn = mod7.autoLoopRunning() === true
+      writeFileSync(sf, JSON.stringify({ autoPull: false, autoPush: false }), 'utf8')
+      await nap(800)
+      const stoppedWhenOff = mod7.autoLoopRunning() === false
+      check('真行为：开着时循环在跑，关掉后循环自己停', runningWhenOn && stoppedWhenOff,
+        JSON.stringify({ runningWhenOn, stoppedWhenOff }))
+      const req7 = { method: 'POST', url: '/config-sync/settings', headers: { host: 'localhost:3080', origin: 'http://localhost:3080', 'content-type': 'application/json' }, destroy() {}, on(e, f) { this['_' + e] = f; return this } }
+      const res7 = { statusCode: 200, setHeader() {}, end() {}, destroy() {} }
+      const p7 = routes7.get('/config-sync/settings')(req7, res7)
+      req7._data?.(JSON.stringify({ autoPush: true }))
+      req7._end?.()
+      await p7
+      await nap(300)
+      check('真行为：保存设置重新打开开关后循环恢复（无需重启）', mod7.autoLoopRunning() === true, '循环没起来')
+    } finally {
+      if (prevFirst === undefined) delete process.env.DSH_SYNC_AUTO_FIRST_MS; else process.env.DSH_SYNC_AUTO_FIRST_MS = prevFirst
+      if (prevRecheck === undefined) delete process.env.DSH_SYNC_AUTO_RECHECK_MS; else process.env.DSH_SYNC_AUTO_RECHECK_MS = prevRecheck
+      rmSync(loopHome, { recursive: true, force: true })
+    }
+  }
+
   // ── 真调用回归：只做源码断言抓不到「引用未定义变量」这类运行时错误 ──
   // 实测踩过：updatePayload 里用了它没有的 dshHome 形参，node --check 通过、
   // 源码断言也通过，但面板一点「检查更新」就报 dshHome is not defined。

@@ -3164,6 +3164,11 @@ async function handleSettings(req, res, config) {
     // 只撤对应那一种：关 autoPush 不该把已排队的 pull 也撤了。
     if (before.autoPush && !autoPush) cancelWatcher(dshHome, { mode: 'push', reason: '已关闭「退出时自动推送」' })
     if (before.autoPull && !autoPull) cancelWatcher(dshHome, { mode: 'pull', reason: '已关闭「启动时自动拉取」' })
+    // 从「两个都关」变成「至少开一个」：把复查循环起来，不必重启客户端。
+    // 原来只在插件加载时排一次定时器，启动时是关的 → 打开开关后要重启才生效。
+    if ((!before.autoPull && !before.autoPush) && (autoPull || autoPush)) {
+      try { scheduleAutoStart(config) } catch { /* 起不来不影响保存本身 */ }
+    }
     let gitSet = null
     if (repo && isDir(join(repo, '.git')) && remoteUrl) {
       const current = await git(repo, ['remote', 'get-url', 'origin'])
@@ -5251,13 +5256,35 @@ async function handleAuto(req, res, config) {
 }
 
 /** 启动后的自动检查：延迟跑，避免和客户端自身的启动流程抢 IO；失败只记进状态，不打扰用户。 */
+/** 停掉自动检查的首检定时器与 2 分钟复查循环（开关关掉时用）。 */
+function stopAutoLoop() {
+  try { if (autoState.timer) clearTimeout(autoState.timer) } catch { }
+  try { if (autoState.interval) clearInterval(autoState.interval) } catch { }
+  autoState.timer = null
+  autoState.interval = null
+}
+
+/** 自动检查循环是否在跑（自检用；面板不需要）。 */
+export function autoLoopRunning() {
+  return Boolean(autoState.timer || autoState.interval)
+}
+
 function scheduleAutoStart(config) {
   const dshHome = config?.dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
-  const settings = readSettings(dshHome)
-  if (!settings.autoPull && !settings.autoPush) return
-  if (autoState.timer) return
+  if (autoState.timer || autoState.interval) return
+  const first = readSettings(dshHome)
+  if (!first.autoPull && !first.autoPush) return
   const run = async () => {
     try {
+      // 每轮**重读**设置：原来只在插件加载时读一次，run() 闭包一直用那份旧值 ——
+      // 用户在面板关掉「退出时自动推送」后，每 2 分钟的复查照旧按旧值排队推送。
+      // 0.7.6 只修了「关开关撤销已排队守护」，没修这条复查循环，所以那次只算修了一半。
+      const settings = readSettings(dshHome)
+      if (!settings.autoPull && !settings.autoPush) {
+        // 两个开关都关了：把循环停掉，别再空转；以后重新打开时由保存设置那边重新起。
+        stopAutoLoop()
+        return
+      }
       // 已经排队等退出了就别重复拉起 watcher：第二遍 fetch/stat 纯属浪费
       if (autoState.pending) return
       const repo = resolveRepo(config?.repoPath, dshHome).repo || ''
@@ -5368,12 +5395,14 @@ function scheduleAutoStart(config) {
     }
   }
   // 首检别拖太久：用户可能开起来看一眼就关窗口，20 秒会让他这次关闭什么都没推。
-  autoState.timer = setTimeout(run, 8 * 1000)
+  const firstMs = Math.max(100, Number(process.env.DSH_SYNC_AUTO_FIRST_MS) || 8 * 1000)
+  autoState.timer = setTimeout(run, firstMs)
   try { autoState.timer.unref?.() } catch { }
   // 之后每 2 分钟复查一次：会话/资料是运行中才产生的，只在启动判一次会把它们全漏掉。
   // 命中就排一次队，watcher 已在等进程退出，退出即执行；已排队时 run 会直接返回。
   try {
-    autoState.interval = setInterval(run, 2 * 60 * 1000)
+    const recheckMs = Math.max(200, Number(process.env.DSH_SYNC_AUTO_RECHECK_MS) || 2 * 60 * 1000)
+    autoState.interval = setInterval(run, recheckMs)
     autoState.interval.unref?.()
   } catch { }
 }
