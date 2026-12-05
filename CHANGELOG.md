@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.5](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.4...v0.8.5) (2026-12-05)
+
+
+### Bug Fixes
+
+* 修 updatePayload 引用未定义 dshHome + 更新后清理临时文件（不发版，仅推仓库） ([7fb1a52](https://github.com/huanyu-a/dsh-profile-config-sync/commit/7fb1a52177dbe2b81491f13dd885810e19b5031f))
+
 ## [0.8.4](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.3...v0.8.4) (2026-12-05)
 
 
