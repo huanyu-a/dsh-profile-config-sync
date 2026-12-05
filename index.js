@@ -3599,7 +3599,7 @@ async function fetchTarballBuffer(url, timeoutMs = 120 * 1000) {
 // 发布说明缓存：key = 版本|integrity。同一次会话里反复点「检查更新」不该反复下 400KB 的包。
 const notesCache = new Map()
 
-function updatePayload(state, settings = {}, resolvedToken = null) {
+export function updatePayload(state, settings = {}, resolvedToken = null, dshHome = '') {
   const remote = state.manifest
   const installed = state.liveInstall || null
   const reg = effectiveNpmRegistry(settings)
@@ -3671,7 +3671,7 @@ function updatePayload(state, settings = {}, resolvedToken = null) {
       }
       : null,
     restartRequired,
-    pending: livePending(dshHome),
+    pending: livePending(dshHome || undefined),
   }
 }
 

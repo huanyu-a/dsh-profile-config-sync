@@ -1825,6 +1825,59 @@ console.log('== 跨机路径占位符与问题反馈 ==')
       '被占用时用户没有可点的出路')
   }
 
+  // ── 真调用回归：只做源码断言抓不到「引用未定义变量」这类运行时错误 ──
+  // 实测踩过：updatePayload 里用了它没有的 dshHome 形参，node --check 通过、
+  // 源码断言也通过，但面板一点「检查更新」就报 dshHome is not defined。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const mod = await import(pathToFileURL(join(selfDir, '..', 'index.js')).href)
+    let payload = null
+    let threw = ''
+    try {
+      payload = mod.updatePayload({ checking: false, checkedAt: 0, error: '', sources: [], prepared: null }, {}, null)
+    } catch (e) { threw = String((e && e.message) || e) }
+    check('updatePayload 能被真调用（不引用未定义变量）',
+      threw === '' && payload && typeof payload === 'object',
+      threw || '返回不是对象')
+    check('updatePayload 不带 dshHome 也能算出 pending（有默认值兜底）',
+      payload && Object.prototype.hasOwnProperty.call(payload, 'pending'),
+      '缺 pending 字段')
+  }
+
+  // ── 更新后的临时文件清理（用户提问：更新后会不会删除临时文件）──
+  // 解包目录一直有清，但「已下载的更新包」与「更新前的整目录备份」从来没删过，只增不减。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const inst = await import(pathToFileURL(join(selfDir, '..', 'runtime', 'install-plugin.mjs')).href)
+    const cHome = mkdtempSync(join(tmpdir(), 'dsh-clean-'))
+    try {
+      mkdirSync(join(cHome, 'update-staging'), { recursive: true })
+      const pkg = join(cHome, 'update-staging', 'x-9.9.9.tgz')
+      writeFileSync(pkg, 'fake', 'utf8')
+      const manual = join(cHome, 'manual.tgz')
+      writeFileSync(manual, 'keep', 'utf8')
+      check('安装成功后删掉 update-staging 里那份更新包',
+        inst.removeStagedPackage(pkg, cHome) === true && !existsSync(pkg), '没删掉')
+      check('用户手工指定的安装包不动（可能是他要留的）',
+        inst.removeStagedPackage(manual, cHome) === false && existsSync(manual), '误删了用户的包')
+      mkdirSync(join(cHome, 'backups'), { recursive: true })
+      for (const n of ['plugin-0.1-a', 'plugin-0.2-b', 'plugin-0.3-c', 'plugin-0.4-d', 'plugin-0.5-e']) mkdirSync(join(cHome, 'backups', n))
+      mkdirSync(join(cHome, 'backups', 'apply-20261205T000000'))
+      const removed = inst.removeOldPluginBackups(cHome, 3)
+      const left = readdirSync(join(cHome, 'backups')).sort()
+      check('旧插件备份只留最近 3 份', removed.length === 2 && left.filter((n) => n.startsWith('plugin-')).length === 3, JSON.stringify(left))
+      check('配置快照 apply-* 不受影响（那是另一类备份）', left.includes('apply-20261205T000000'), JSON.stringify(left))
+    } finally { rmSync(cHome, { recursive: true, force: true }) }
+    const psInst = readFileSync(join(selfDir, '..', 'runtime', 'install-plugin.ps1'), 'utf8')
+    check('PS 版同样清理（跨引擎对齐）',
+      /function Remove-StagedPackage/.test(psInst) && /function Remove-OldPluginBackups/.test(psInst)
+      && /Remove-StagedPackage \$UpdateTgz/.test(psInst) && /Remove-OldPluginBackups 3/.test(psInst),
+      'PS 侧没清或没在成功路径调用')
+    check('import install-plugin.mjs 不会顺手真装一遍（只在直接执行时跑 main）',
+      /const invokedDirectly = /.test(readFileSync(join(selfDir, '..', 'runtime', 'install-plugin.mjs'), 'utf8')),
+      '被 import 就会触发一次真安装')
+  }
+
   // ── issue #25：排队跑完后「取消排队」按钮要自动消失 ──
   // 实测：退出时自动推送跑完之后，内存里那条 pending 还留着，面板永远显示「取消排队」。
   {

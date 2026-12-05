@@ -22,7 +22,7 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
@@ -260,6 +260,9 @@ async function main() {
       copyTree(join(stage, e.name), join(pluginDir, e.name))
     }
     log(`已覆盖插件目录：${pluginDir}`)
+    // 安装成功才删更新包（失败保留，重试不用重下）；旧备份留最近 3 份
+    removeStagedPackage(tgzFile, dshHome, log)
+    removeOldPluginBackups(dshHome, 3, log)
     finish(true, { version: gotVersion, backup })
   } catch (e) {
     const message = String((e && e.stack) || e)
@@ -271,9 +274,50 @@ async function main() {
   }
 }
 
+/**
+ * 收尾清理：删掉这次用的更新包 + 旧插件备份只留最近 N 份。
+ *
+ * 为什么需要（用户提问：更新后会不会删除临时文件）：解包临时目录一直有清，
+ * 但「已下载的更新包」和「更新前的整目录备份」从来没删过，每升一版各留一份、只增不减。
+ * 与 install-plugin.ps1 的 Remove-StagedPackage / Remove-OldPluginBackups 同语义。
+ */
+export function removeStagedPackage(pkgFile, dshHome, log = () => {}) {
+  if (!pkgFile || !dshHome) return false
+  try {
+    const full = resolve(String(pkgFile))
+    const staging = resolve(join(dshHome, 'update-staging'))
+    // 只删我们自己下载的那份；用户手工指定的安装包不动
+    if (!full.startsWith(staging + sep) && full !== staging) return false
+    if (!existsSync(full)) return false
+    rmSync(full, { force: true })
+    log(`已删除下载的更新包：${basename(full)}`)
+    return true
+  } catch { return false }
+}
+
+export function removeOldPluginBackups(dshHome, keep = 3, log = () => {}) {
+  const removed = []
+  try {
+    const root = join(dshHome, 'backups')
+    if (!existsSync(root)) return removed
+    const dirs = readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name.startsWith('plugin-'))
+      .map((e) => e.name)
+      .sort()
+      .reverse()
+    for (const name of dirs.slice(keep)) {
+      try { rmSync(join(root, name), { recursive: true, force: true }); removed.push(name); log(`已清理旧插件备份：${name}`) } catch { /* 删不掉就留着 */ }
+    }
+  } catch { /* 备份目录读不了不算失败 */ }
+  return removed
+}
+
 // spawnSync 只为保持与 PowerShell 版一致的「子进程里跑」语义（宿主用 execFile 调它）。
 void spawnSync
 void SELF_DIR
 void sep
 
-main()
+// 只在「被直接执行」时跑安装流程：被 import（自检要单测清理函数）时不能顺手装一遍插件。
+// 原来无条件 main()，任何 import 都会触发一次真安装 —— 实测踩过。
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+if (invokedDirectly) main()

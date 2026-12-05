@@ -290,6 +290,40 @@ try {
   EmitResult $false ('安装包有问题：' + $_.Exception.Message) ''
 }
 
+# ── 收尾清理：临时文件不留垃圾 ──
+# 为什么需要（用户提问：更新后会不会删除临时文件）：解包目录和 %TEMP% 里的 tgz 一直有清，
+# 但「已下载的更新包」和「更新前的整目录备份」从来没删过 —— 每升一版各留一份，只增不减。
+# 本机走 pnpm 装看不到，走面板更新器的机器（Windows）会一直堆。
+function Remove-StagedPackage([string]$pkgFile) {
+  # 只删 update-staging 下我们自己下载的那份；用户手工指定的路径不动（可能是他要留的安装包）
+  if (-not $pkgFile) { return }
+  try {
+    $full = [IO.Path]::GetFullPath($pkgFile)
+    $staging = [IO.Path]::GetFullPath((Join-Path $DshHome 'update-staging'))
+    if (-not $full.StartsWith($staging, [StringComparison]::OrdinalIgnoreCase)) { return }
+    if (Test-Path -LiteralPath $full) {
+      Remove-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+      Log ("已删除下载的更新包：{0}" -f (Split-Path -Leaf $full))
+    }
+  } catch { }
+}
+
+function Remove-OldPluginBackups([int]$Keep = 3) {
+  # 只留最近 N 份 plugin-<旧版本>-<时间戳>，更早的删掉。名字带时间戳，按名字倒序即时间倒序。
+  try {
+    $root = Join-Path $DshHome 'backups'
+    if (-not (Test-Path -LiteralPath $root)) { return }
+    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'plugin-*' -ErrorAction SilentlyContinue |
+      Sort-Object Name -Descending)
+    if ($dirs.Count -le $Keep) { return }
+    $drop = $dirs | Select-Object -Skip $Keep
+    foreach ($d in $drop) {
+      Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+      Log ("已清理旧插件备份：{0}" -f $d.Name)
+    }
+  } catch { }
+}
+
 # 整目录备份：写坏了能手动拷回去，也能自动回滚
 $backup = Join-Path (Join-Path $DshHome 'backups') ("plugin-{0}-{1}" -f $(if ($currentVersion) { $currentVersion } else { 'unknown' }), $stamp)
 $backupOk = $false
@@ -325,4 +359,7 @@ if ($installError) {
 
 if ($stage -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+# 安装成功才删更新包：失败时保留，重试不用重下
+Remove-StagedPackage $UpdateTgz
+Remove-OldPluginBackups 3
 EmitResult $true '' $(if ($backupOk) { $backup } else { '' })
