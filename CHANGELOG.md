@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.4](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.3...v0.8.4) (2026-12-05)
+
+
+### Bug Fixes
+
+* 上传失败报原因 + 排队状态自愈 + 老客户端更新清单 + 只读令牌附件提示（[#17](https://github.com/huanyu-a/dsh-profile-config-sync/issues/17) [#25](https://github.com/huanyu-a/dsh-profile-config-sync/issues/25) [#26](https://github.com/huanyu-a/dsh-profile-config-sync/issues/26) [#22](https://github.com/huanyu-a/dsh-profile-config-sync/issues/22) 追问） ([fd0ccb7](https://github.com/huanyu-a/dsh-profile-config-sync/commit/fd0ccb7f51035031123401609e5f2b917059363d))
+
 ## [0.8.3](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.2...v0.8.3) (2026-12-01)
 
 
