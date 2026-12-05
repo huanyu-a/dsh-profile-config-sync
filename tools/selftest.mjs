@@ -1825,6 +1825,60 @@ console.log('== 跨机路径占位符与问题反馈 ==')
       '被占用时用户没有可点的出路')
   }
 
+  // ── issue #25：排队跑完后「取消排队」按钮要自动消失 ──
+  // 实测：退出时自动推送跑完之后，内存里那条 pending 还留着，面板永远显示「取消排队」。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const idx6 = readFileSync(join(selfDir, '..', 'index.js'), 'utf8')
+    check('状态序列化前先清过期排队（面板不再显示假的「取消排队」）',
+      /function pendingIsStale\(pending, dshHome\)/.test(idx6) && /pending: livePending\(dshHome\)/.test(idx6),
+      'pending 从不校验，跑完仍显示取消排队')
+    const { pendingIsStale } = await import(pathToFileURL(join(selfDir, '..', 'index.js')).href)
+    const pHome = mkdtempSync(join(tmpdir(), 'dsh-pending-'))
+    try {
+      const now = Date.now()
+      const recent = pendingIsStale({ mode: 'push', at: now - 10_000, watcherPid: 999999 }, pHome) === false
+      const dead = pendingIsStale({ mode: 'push', at: now - 600_000, watcherPid: 999999 }, pHome) === true
+      writeFileSync(join(pHome, 'auto-sync.lock'), JSON.stringify({ pid: process.pid, mode: 'push', at: now }))
+      const lockAlive = pendingIsStale({ mode: 'push', at: now - 600_000, watcherPid: 999999 }, pHome) === false
+      writeFileSync(join(pHome, 'auto-sync.lock'), JSON.stringify({ pid: 999999, mode: 'push', at: now }))
+      const lockDead = pendingIsStale({ mode: 'push', at: now - 600_000, watcherPid: 999999 }, pHome) === true
+      check('判定四态正确：刚排队/守护活着 保留，进程没了 才隐藏',
+        recent && dead && lockAlive && lockDead,
+        JSON.stringify({ recent, dead, lockAlive, lockDead }))
+    } finally { rmSync(pHome, { recursive: true, force: true }) }
+  }
+
+  // ── issue #26：老客户端的更新清单停在 0.6.49，三个源全 404 ──
+  // 0.6.47 起只查 npm，但老版本仍读仓库根的 version.json；它宣告的 0.6.49 从未发布到 npm，
+  // tgz 又指向 GitHub Release 里不存在的资产 → 手机端永远「下载失败」。
+  {
+    const selfDir = dirname(fileURLToPath(import.meta.url))
+    const vj = JSON.parse(readFileSync(join(selfDir, '..', 'version.json'), 'utf8'))
+    const pkg = JSON.parse(readFileSync(join(selfDir, '..', 'package.json'), 'utf8'))
+    // 注意：version.json 跟的是 **npm 上已上架的 latest**，package.json 是「即将发布」的版本，
+    // 开发期两者本来就会差一格。要断言的是「清单不超前于源码」——即绝不宣告一个还没发布的版本
+    // （issue #26 就是宣告了从未上架的 0.6.49）。
+    const cmpVer = (a, b) => {
+      const pa = String(a).split('.').map(Number); const pb = String(b).split('.').map(Number)
+      for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d }
+      return 0
+    }
+    check('version.json 不超前于源码版本（不宣告没发布过的包）',
+      cmpVer(vj.version, pkg.version) <= 0,
+      `version.json ${vj.version} / package.json ${pkg.version}`)
+    check('version.json 的 tgz 指向 npm registry（不是不存在的 GitHub Release 资产）',
+      /^https:\/\/registry\.npmjs\.org\//.test(String(vj.tgz || '')),
+      String(vj.tgz))
+    check('version.json 带真实 sha256（老客户端只认这个字段，空着就跳过校验）',
+      /^[0-9a-f]{64}$/.test(String(vj.sha256 || '')),
+      String(vj.sha256))
+    check('有工具 + 定时流水线维护 version.json（否则迟早再烂一次）',
+      existsSync(join(selfDir, '..', 'tools', 'version-manifest.mjs'))
+      && existsSync(join(selfDir, '..', '.github', 'workflows', 'version-manifest.yml')),
+      '缺维护机制')
+  }
+
   // ── issue #22：附件在 GitHub 页面不显示 ──
   // 实测：草稿 release 的 asset 地址 /releases/download/untagged-<hash>/<name>
   // 匿名与带令牌都 404 → 正文里的 ![](url) 永远是裂图。已发布后 tag 版地址匿名 200。
@@ -1843,6 +1897,12 @@ console.log('== 跨机路径占位符与问题反馈 ==')
     check('附件没传上去时正文里留痕（网页上看不出「本来有图」）',
       /附件未上传 \/ attachments not uploaded/.test(idx5),
       '附件失败只回给面板，issue 正文无痕')
+    check('无写权限的令牌不硬试上传（GitHub 一律回 404，用户看不懂）',
+      /attachBlocked = t\(/.test(idx5) && /if \(!attachBlocked\) \{/.test(idx5),
+      '仍对只读令牌硬传附件，报一句 404 Not Found')
+    check('权限不足时给人话原因 + 可直接补图的网页地址',
+      /attachmentBlocked: attachBlocked/.test(idx5) && /attachmentEditUrl/.test(idx5),
+      '只回 404，用户不知道是权限问题也没有出路')
   }
   check('跨站请求被拒（roots）', await (async () => {
     const r = await call('/config-sync/roots', {

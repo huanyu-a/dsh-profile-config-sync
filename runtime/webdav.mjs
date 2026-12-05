@@ -612,6 +612,35 @@ export function contentHash(buf) {
  * —— 那可能是另一台机器推上去的，删了就等于抢别人的配置。
  * 返回 { ok, uploaded, skipped, errors }。
  */
+/**
+ * 把一次上传进度回调变成要打印的行（issue #17）。
+ *
+ * 为什么单独抽出来：失败原因必须**边跑边报**。原来只在最后统一打前 20 条，
+ * 一旦中途被停止或崩掉，用户拿到的日志就只有「失败 2907」而没有任何原因 —— 无从定位。
+ * 同一个 401/429 刷几千遍没有意义，所以按「去掉文件名后的原因」去重，最多报 12 条不同原因。
+ */
+export function uploadProgressLines(p, state) {
+  const out = []
+  if (!p) return out
+  if (p.phase === 'scan') {
+    out.push({ text: `上传扫描：共 ${p.total} 个文件`, err: false })
+    return out
+  }
+  out.push({
+    text: `上传进度：${p.done}/${p.total}（已上传 ${p.uploaded} · 跳过 ${p.skipped}${p.errors ? ` · 失败 ${p.errors}` : ''}）`,
+    err: false,
+  })
+  if (p.lastError && state && state.lines < 12) {
+    const reason = String(p.lastError).replace(/^[^:]*:\s*/, '')
+    if (!state.seen.has(reason)) {
+      state.seen.add(reason)
+      state.lines++
+      out.push({ text: `  [!] 上传失败原因：${p.lastError}`, err: true })
+    }
+  }
+  return out
+}
+
 export async function uploadRepo(w, localRepo, { dryRun = false, onProgress = null } = {}) {
   const uploaded = [], skipped = [], errors = []
   if (!w.enabled) return { ok: false, uploaded, skipped, errors: ['WebDAV 未配置'] }
@@ -676,7 +705,7 @@ export async function uploadRepo(w, localRepo, { dryRun = false, onProgress = nu
             const now = Date.now()
             if (idx + 1 === files.length || now - lastReportAt >= 1200) {
               lastReportAt = now
-              try { onProgress({ phase: 'upload', done: idx + 1, total: files.length, uploaded: uploaded.length, skipped: skipped.length, errors: errors.length, current: rel }) } catch { }
+              try { onProgress({ phase: 'upload', done: idx + 1, total: files.length, uploaded: uploaded.length, skipped: skipped.length, errors: errors.length, current: rel, lastError: errors.length ? errors[errors.length - 1] : '' }) } catch { }
             }
           }
           continue
@@ -1004,21 +1033,29 @@ export async function runWebdavCli(argv) {
       console.error('WebDAV 地址不是 https（明文传输密码有风险）；确需使用请设 DSH_SYNC_ALLOW_INSECURE=1')
       return 1
     }
+    // 失败原因必须边跑边报（issue #17：实测 2907 个文件全失败，日志里只有进度、一条原因都没有）。
+    // 原来只在最后统一打前 20 条 —— 一旦中途被停止/崩掉，用户拿到的日志完全无法定位。
+    // 按「原因文本」去重后限量打印：同一个 401/429 刷几千遍没有意义，不同原因才值得看。
+    const reasonState = { seen: new Set(), lines: 0 }
     const r = await uploadRepo(w, repoRoot, {
       onProgress: (p) => {
-        if (p.phase === 'scan') {
-          console.log(`上传扫描：共 ${p.total} 个文件`)
-        } else {
-          console.log(`上传进度：${p.done}/${p.total}（已上传 ${p.uploaded} · 跳过 ${p.skipped}${p.errors ? ` · 失败 ${p.errors}` : ''}）`)
+        for (const line of uploadProgressLines(p, reasonState)) {
+          if (line.err) console.error(line.text)
+          else console.log(line.text)
         }
       },
     })
-    const purge = await purgeForbiddenFromCloud(w)
-    const lockPurge = await purgeStaleLocksFromCloud(w)
-    if (purge.deleted.length) console.log(`云端清理：删除 ${purge.deleted.length} 个历史文件（浏览器剖面）`)
-    if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
+    // 总结先打：后面的云端清理若抛异常，也不能把「上传了多少、失败多少、为什么」吞掉
     console.log(`WebDAV 上传：上传 ${r.uploaded.length} · 跳过 ${r.skipped.length} · 错误 ${r.errors.length}`)
     for (const e of r.errors.slice(0, 20)) console.error(`  [!] ${e}`)
+    try {
+      const purge = await purgeForbiddenFromCloud(w)
+      const lockPurge = await purgeStaleLocksFromCloud(w)
+      if (purge.deleted.length) console.log(`云端清理：删除 ${purge.deleted.length} 个历史文件（浏览器剖面）`)
+      if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
+    } catch (e) {
+      console.error(`  [!] 云端清理没跑完（不影响上面的上传结果）：${(e && e.message) || e}`)
+    }
     return r.ok ? 0 : 1
   }
   if (cmd === 'download') {

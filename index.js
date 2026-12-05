@@ -1424,7 +1424,7 @@ async function inspect(config) {
       lastCheckAt: autoState.lastCheckAt,
       lastCheckError: autoState.lastCheckError,
       drift: autoState.drift,
-      pending: autoState.pending,
+      pending: livePending(dshHome),
       // 0.6.49：后台自动拉取（启动时那条，没有请求也没有面板）在 macOS 上不再弹原生框，
       // 而是把这个提示挂出来，由面板的「立即拉取」接手 —— 否则对话框被窗口挡住就等于永不发生。
       pullPrompt: autoState.pullPrompt || null,
@@ -2511,6 +2511,43 @@ function closeDsh(appRoot = '') {
 
   quitSoft()
   return true
+}
+
+/**
+ * 排队条目还作数吗（issue #25）。
+ *
+ * autoState.pending 只是内存里的一条记录：排队成功 → DSH 退出 → watcher 干活 → 结束。
+ * 但如果用户没真的退出、或 watcher 早就跑完/崩了，这条记录会一直留着，
+ * 面板就永远显示「取消排队」，点它还回一句「已取消」—— 其实什么都没在跑。
+ *
+ * 判据（宁可晚点隐藏，也不要把真在等退出的守护藏掉）：
+ * - 60 秒内的新条目一律当作有效（watcher 刚 spawn，锁文件可能还没落盘）
+ * - auto-sync.lock 里的 pid 还活着 → 有效
+ * - pending.watcherPid 还活着 → 有效
+ * - 否则视为过期，清掉
+ */
+export function pendingIsStale(pending, dshHome) {
+  if (!pending) return false
+  const at = Number(pending.at) || 0
+  const age = Date.now() - at
+  if (at && age >= 0 && age < 60000) return false
+  if (pending.watcherPid && isProcessAlive(Number(pending.watcherPid))) return false
+  try {
+    const lockFile = join(dshHome, 'auto-sync.lock')
+    if (isFile(lockFile)) {
+      const lockText = readFileSync(lockFile, 'utf8')
+      const lockPid = Number((lockText.match(/"pid"\s*:\s*(\d+)/) || [])[1]) || 0
+      if (lockPid > 0 && isProcessAlive(lockPid)) return false
+    }
+  } catch { /* 锁读不出来就按过期处理 */ }
+  return true
+}
+
+/** 读状态前顺手清掉过期排队，保证面板看到的就是真实情况。 */
+function livePending(dshHome) {
+  const home = dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
+  if (autoState.pending && pendingIsStale(autoState.pending, home)) autoState.pending = null
+  return autoState.pending
 }
 
 function isProcessAlive(pid) {
@@ -3634,7 +3671,7 @@ function updatePayload(state, settings = {}, resolvedToken = null) {
       }
       : null,
     restartRequired,
-    pending: autoState.pending,
+    pending: livePending(dshHome),
   }
 }
 
@@ -7055,11 +7092,32 @@ async function handleFeedback(req, res, config) {
 
     // 先传附件：资产一旦上传就留在仓库里，所以放在建 issue 之前——
     // 建 issue 失败时至少能把这些 URL 存进待发队列，补发时不用再传一遍。
+    //
+    // 但「传附件」需要仓库写权限（release assets 属于 contents），而「提 issue」只需要读权限。
+    // 外部反馈者的令牌通常不是仓库所有者（实测 issue #22 追问：令牌属于 GeniusQA），
+    // GitHub 对无权限一律回 404 —— 用户看到「xxx.png: 404 Not Found」根本不知道是权限问题。
+    // 所以先判权限：不是所有者就别硬试，直接说清楚原因并给网页拖入的出路。
     const uploaded = []
-    for (const a of attachments) {
-      const r = await uploadFeedbackAsset(g.repo, g.token, a.name, a.buf, a.type)
-      if (r.ok) uploaded.push({ name: r.name, url: r.url, type: r.type })
-      else attachErrors.push(`${a.name}: ${r.error}`)
+    let attachBlocked = ''
+    if (attachments.length) {
+      const login = await ghIdentity(g.token, dshHome, g.login)
+      const owner = ownerOf(g.repo)
+      if (!login || login.toLowerCase() !== owner.toLowerCase()) {
+        attachBlocked = t(
+          `附件需要仓库写权限，而当前令牌属于 ${login || '未知账号'}（仓库所有者是 ${owner}），所以没有上传。`
+          + `请点下面的链接打开网页，把附件手动拖进正文即可提交。`,
+          `Attachments need write access to the repo, but this token belongs to ${login || 'unknown'} (the repo owner is ${owner}), so they were not uploaded. `
+          + `Open the page below and drag the files into the body to submit.`,
+        )
+        for (const a of attachments) attachErrors.push(`${a.name}: ${t('令牌无仓库写权限，未上传', 'token has no write access — not uploaded')}`)
+      }
+    }
+    if (!attachBlocked) {
+      for (const a of attachments) {
+        const r = await uploadFeedbackAsset(g.repo, g.token, a.name, a.buf, a.type)
+        if (r.ok) uploaded.push({ name: r.name, url: r.url, type: r.type })
+        else attachErrors.push(`${a.name}: ${r.error}`)
+      }
     }
 
     const r = await createIssue(g.repo, g.token, title, text, config, uploaded, attachErrors)
@@ -7071,6 +7129,9 @@ async function handleFeedback(req, res, config) {
         item: issueToItem(r.json),
         attachments: uploaded.map((u) => ({ name: u.name, url: u.url })),
         attachmentErrors: attachErrors,
+        // 权限不足时给一句人话 + 可直接补图的网页地址（issue 已建好，编辑正文即可拖入）
+        attachmentBlocked: attachBlocked,
+        attachmentEditUrl: attachBlocked ? `${r.json.html_url}#issue-comment-box` : '',
       })
       return
     }

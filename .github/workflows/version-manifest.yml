@@ -1,0 +1,46 @@
+# 维护仓库根的 version.json —— 老客户端（0.6.46 及更早）的更新清单。
+#
+# 为什么需要单独一条流水线（issue #26）：0.6.47 起插件只查 npm，但老版本仍在读这个文件。
+# 它曾停在 0.6.49 —— 那个版本从未发布到 npm，tgz 又指向 GitHub Release 里不存在的资产，
+# 于是手机端 DSH GO（跑着 0.6.41）显示「有新版本 0.6.49」，点下载三个源全部 404。
+#
+# 为什么不挂在 release.yml 的 publish 之后：那条流水线只是把包 stage 到 npm，
+# 真正上架要等维护者批准（实测间隔几分钟到几十分钟）。那时去查 npm 会拿不到新版本。
+# 所以这里按天巡检：只要 npm 上的 latest 与清单不一致就重写并提交。
+name: version-manifest
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: version-manifest
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Refresh version.json from npm
+        run: node tools/version-manifest.mjs
+      - name: Commit if changed
+        run: |
+          if git diff --quiet -- version.json; then
+            echo "version.json 已是最新，无需提交"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.json
+          git commit -m "chore: 同步 version.json 到 npm 上的最新版本（老客户端更新清单）"
+          git push origin HEAD:main

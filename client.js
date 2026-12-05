@@ -3997,9 +3997,12 @@ window.__ModuleLoader__.load({
           // 只把 { name, type, data } 发出去：size 是本机展示用的，服务端不需要
           const attachments = files.map((f) => ({ name: f.name, type: f.type, data: f.data }))
           const r = await callFeedback({ title, body: text, attachments })
-          const attachNote = (r && Array.isArray(r.attachmentErrors) && r.attachmentErrors.length)
-            ? M(`；有附件没传上去：${r.attachmentErrors.join('、')}`, `; some attachments failed: ${r.attachmentErrors.join(', ')}`)
-            : ''
+          // 权限不足时给的是人话原因（不是「404 Not Found」），并附可直接补图的网页地址
+          const attachNote = (r && r.attachmentBlocked)
+            ? `；${r.attachmentBlocked}${r.attachmentEditUrl ? ` ${r.attachmentEditUrl}` : ''}`
+            : ((r && Array.isArray(r.attachmentErrors) && r.attachmentErrors.length)
+              ? M(`；有附件没传上去：${r.attachmentErrors.join('、')}`, `; some attachments failed: ${r.attachmentErrors.join(', ')}`)
+              : '')
           if (r && r.needToken && r.fallbackUrl) {
             // 没有令牌：把这单交给浏览器——预填好标题/正文/环境块，登录状态下点一下就建好了
             try { window.open(r.fallbackUrl, '_blank', 'noopener') } catch { }

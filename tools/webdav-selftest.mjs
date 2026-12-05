@@ -23,7 +23,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   downloadRepo, normalizeWebdav, secretSkipReason, testConnection, uploadRepo,
@@ -309,6 +309,26 @@ try {
   const badRes = await downloadRepo(bad, join(stage, 'repoD'))
   check('连不上时就报错（不当成空云端）',
     badRes.ok === false && badRes.errors.length > 0, JSON.stringify(badRes.errors))
+  // issue #17：上传失败原因必须边跑边报，否则「失败 2907」的日志无法定位。
+  // 这里直接单测格式化函数：同类原因去重、不同原因各报一次、最多 12 条。
+  {
+    const { uploadProgressLines } = await import(pathToFileURL(join(HERE, '..', 'runtime', 'webdav.mjs')).href)
+    const st = { seen: new Set(), lines: 0 }
+    let sameCount = 0
+    for (let i = 0; i < 200; i++) {
+      for (const l of uploadProgressLines({ phase: 'upload', done: i + 1, total: 200, uploaded: 0, skipped: 0, errors: i + 1, lastError: `prompt/f${i}.txt: 429 限流` }, st)) {
+        if (l.err) sameCount++
+      }
+    }
+    check('同一个上传失败原因只报一次（不会被几千个文件刷屏）', sameCount === 1, `报了 ${sameCount} 次`)
+    const other = uploadProgressLines({ phase: 'upload', done: 201, total: 300, uploaded: 0, skipped: 0, errors: 201, lastError: 'prompt/x.txt: 401 未授权' }, st).filter((l) => l.err)
+    check('换一种失败原因立刻再报', other.length === 1, JSON.stringify(other))
+    // 再造 20 种不同原因，验证上限确实是 12（前面只出现了 2 种）
+    for (let i = 0; i < 20; i++) {
+      uploadProgressLines({ phase: 'upload', done: i, total: 9, uploaded: 0, skipped: 0, errors: 1, lastError: `f.txt: 原因${i}` }, st)
+    }
+    check('失败原因最多 12 条（够定位、又不淹没日志）', st.lines === 12, `实际 ${st.lines}`)
+  }
 } catch (e) {
   check('WebDAV 自检未抛异常', false, String((e && e.stack) || e))
 } finally {
