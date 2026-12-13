@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.5...v0.9.0) (2026-12-13)
+
+
+### Features
+
+* **sync:** 适配 DSH 0.3.0-rc.1，跨版本保留启动配置并加固会话日志 ([37dc513](https://github.com/huanyu-a/dsh-profile-config-sync/commit/37dc5139b4f31d713e2dc931c127611e287c9a66))
+
+
+### Bug Fixes
+
+* **auto:** 补完 0.7.6 只修一半的那条 —— 自动复查循环不再沿用加载时的旧设置 ([2f311aa](https://github.com/huanyu-a/dsh-profile-config-sync/commit/2f311aacc9bcf9fc9800a0ac06ecebe0d1b47f8c))
+
 ## [0.8.5](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.4...v0.8.5) (2026-12-05)
 
 
