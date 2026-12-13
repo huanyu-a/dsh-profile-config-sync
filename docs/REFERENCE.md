@@ -9,14 +9,14 @@
 
 | 路径 | 说明 |
 |---|---|
-| `index.js` | 宿主半身：`/config-sync/status`、`prepare`、`settings`、`auto`、`update`、`scope`、`extra-config`、`conflict` 路由 |
+| `index.js` | 宿主半身：13 条路由（`status`、`prepare`、`settings`、`auto`、`update`、`scope`、`extra-config`、`conflict`、`roots`、`feedback`、`cache-guard`、`workspace-view`、`webdav`） |
 | `client.js` | 浏览器半身：侧栏行、面板、设置摘要行 |
 | `cordis.patch.yml` | bundle 补丁层（`id: config-sync`） |
 | `runtime/` | 执行体：7 个 PowerShell 脚本（`capture` / `apply` / `sync` / `restore` / `post-exit` / `common` / 自更新）+ Node 引擎 `sync-engine.mjs`（macOS/Linux）+ `conversations.mjs`（会话记录组）+ `webdav.mjs`（WebDAV 传输）+ `extra-rules.mjs`（插件数据 / 额外路径的规则，面板与引擎共用一份）+ `tools/`（会话 seq 护栏、cwd 修正等，随包发布） |
 | `tools/` | `selftest.mjs`、`clientcheck.mjs`、`pack-plugin.ps1`（**只在源码仓库**，不进安装包） |
-| `version.json` / `releases/` | 自更新清单与安装包（同样只在仓库） |
+| `package.json` / `release-notes.json` | npm 版本与包内发布说明；根 `version.json` 已废弃，不再作为运行时更新清单 |
 
-`tools/` 不在安装副本里，所以 `node tools\selftest.mjs` 这类自检要在仓库里跑；插件运行时也不需要它们（`version.json` 从 GitHub raw 读）。
+`tools/` 不在安装副本里，所以 `node tools\selftest.mjs` 这类自检要在仓库里跑；插件运行时也不需要它们（自更新只查 npm，发布说明从包内 `release-notes.json` 读）。
 
 <a id="slots"></a>
 
@@ -36,13 +36,13 @@
 
 面板 → 「本机仓库」填空目录或已有仓库 → 「云端仓库」填远端 → 点「初始化推送」。它依次：
 
-`git init` → 补 `origin` → 把 runtime 的 6 个执行体（`apply.ps1` / `capture.ps1` / `sync.ps1` / `restore.ps1` / `post-exit.ps1` / `dsh-sync-common.ps1`）+ `tools\fix-session-cwd.mjs` 拷进仓库根 → 写 `profile\host-contract.json`（本机客户端版本）→ `capture` 抓配置 → 提交 → `push -u origin main`。
+`git init` → 补 `origin` → 把 runtime 的 6 个执行体（`apply.ps1` / `capture.ps1` / `sync.ps1` / `restore.ps1` / `post-exit.ps1` / `dsh-sync-common.ps1`）+ `tools\fix-session-cwd.mjs` 拷进仓库根 → 写 `profile\host-contract.json`（Windows 根契约；Node 引擎写 `profile\<平台>\host-contract.json`，本机客户端版本）→ `capture` 抓配置 → 提交 → `push -u origin main`。
 
 隔离环境首次推送的真实产物（15 个文件、commit `3fa3780`）：
 
 ```
 apply.ps1  capture.ps1  dsh-sync-common.ps1  post-exit.ps1  restore.ps1  sync.ps1  tools/fix-session-cwd.mjs
-profile/package.json  profile/cordis.patch.yml  profile/host-contract.json
+profile/package.json  profile/cordis.patch.yml  profile/host-contract.json（Windows 根布局；Node 为 profile/<平台>/...）
 settings/dsh-workspaces.json
 workspace/workspace-registry.json  workspace/default-workspace/notes.md
 conversations/session-index.json  conversations/session_projcache/s1.json
@@ -50,18 +50,18 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 
 ### 目标机器 B：首次拉取的检查项
 
-1. 装**同版本**客户端并**启动一次**（只为生成 `profiles\desktop`，可马上关）。
+1. 装客户端并**启动一次**（只为生成 `profiles\desktop`，可马上关）。推荐两端同版本；版本不同也能拉，但启动配置会保留本机那份。
 2. 装插件，填「本机仓库」（空目录即可）与「云端仓库」（同一远端）。
-3. 点「拉取」：先列出「本机领先几个提交 / 几项未提交」，确认才动手（会用仓库版本覆盖本机配置）。
+3. 点「拉取」：先列出「本机领先几个提交 / 几项未提交」，确认才动手（同版本会用仓库版本覆盖启动配置；版本不同则保留本机启动配置并继续同步可移植内容）。
 4. 起来后检查三件事：工作区列表有、点开历史会话能回原工作区、插件页依赖齐全。
 
 首次拉取的真实输出（`pull_rc=0`）：
 
 ```
-[OK] 宿主版本一致（app = 0.2.2）
+[OK] 宿主版本一致（app = 0.3.0-rc.1）
 [OK] 已还原工作区「default-workspace」→ <B>\app\workspace\SquadLink（1 个文件，字节保真）
 [OK] 工作区登记表已按 ID 合并 → <B>\home\storages\workspace.json（1 个工作区）
-[OK] 会话 projcache 的 cwd 已对齐本机路径：修正 1 个
+[SKIP] 跳过外部会话投影缓存，由本机宿主重建
 [OK] 会话数据全量还原：写入/更新 1 个文件、备份 1 个
 [OK] 全部 0 个插件依赖已就位
 ```
@@ -74,7 +74,7 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 |---|---|---|
 | `参数里的 -AppRoot 对不上，已自动改用：D:\DeepSeekHarness` | `Resolve-DshAppRoot` 只认目录里有 `resources\app.asar` 或 `resources\app\package.json`；假客户端/绿色版少了这两个就退回注册表里的真实安装 | 显式传 `-AppRoot` 时确保该目录有这两者之一 |
 | `[X] 已停止（未抓取、未提交）` | 检测到 `DeepSeek Harness.exe` 在跑，怕抓到写了一半的 `cordis.patch.yml` | 完全退出（含托盘）后重跑，或加 `-Force` |
-| `目标 profile 不存在` | 新机器的 `.dsh` 还没被客户端初始化过 | 先装同版本客户端并启动一次 |
+| `目标 profile 不存在` | 新机器的 `.dsh` 还没被客户端初始化过 | 先装客户端并启动一次（版本可不同） |
 | `本机没有可用的内置运行时` | `<AppRoot>` 下没有 node.exe / 客户端本体 | 装完整客户端；否则会话 cwd 不会被改写、会话列表为空 |
 | 工作区资料到了，但 `~\.dsh\settings.json` 里的自定义键没同步 | 插件配置是**白名单制**（13 项逐个文件），不整份搬 `settings.json` | 确认要同步的键属于白名单（见 README「插件配置跟得走」） |
 
@@ -134,7 +134,7 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 | `GET/POST /config-sync/webdav` | GET 回显当前配置（`url`/`user`/`dir`/`userAgent`/`mode`/`hasPassword`/`secure`）与连通性探测结果（`probe`，含 `error`、`status`、`userAgent`）；POST `{action:'save'\|'test'\|'upload'\|'download', url?, user?, pass?, dir?, mode?, userAgent?}`。`userAgent` 非法（换行 / 非 ASCII / 超 200 字符）直接 400，不静默存成空 |
 | `GET/POST/PATCH /config-sync/feedback` | GET 读 Issue 列表与连接状态；POST 提交（`{title, body, attachments?}`，附件为 `{name, type, data(base64)}`）、存令牌（`?action=token`）、补发队列（`?action=flush`）；PATCH 改状态（`?number=`）。附件先传成仓库 release assets，再把 URL 引进正文 |
 
-跨站请求 403。客户端只 `fetch` 这几条，不 import 任何 `@deepseek-ai/dsh-client-*`，样式只用 `--dsw-alias-*` token。
+13 条路由都声明 `auth:'required'`；新宿主校验 owner Peer，旧宿主回退到 `connection.admit`，无认证服务返回 503，跨站请求 403。客户端只 `fetch` 这几条，不 import 任何 `@deepseek-ai/dsh-client-*`，样式只用 `--dsw-alias-*` token。
 
 **路径解析**：仓库按 README 的优先级；客户端根 `config.appRoot` 优先，留空由插件自身位置推出，换机不用改；`.dsh` 为 `config.dshHome` → `%DSH_HOME%` → `~\.dsh`。
 

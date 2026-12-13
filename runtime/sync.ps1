@@ -8,7 +8,7 @@ DSH 配置同步 —— 一条命令入口（把原来的「capture + git add + 
 
   pwsh -File sync.ps1 push -AppRoot "D:\DSH"                  # 客户端不在默认目录时必须显式传（两个子脚本都会收到）
   pwsh -File sync.ps1 push -Message "加了 xx 插件"            # 自定义提交信息（默认自动生成带机器名和时间）
-  pwsh -File sync.ps1 pull -AllowVersionDrift                 # 两端客户端版本不同时，只同步配置（剔除实验性 bundle）
+  pwsh -File sync.ps1 pull                                    # 两端版本不同时自动保留本机启动配置，继续同步可移植内容
   pwsh -File sync.ps1 push -WorkspaceOnly                     # 只推工作区/会话
   pwsh -File sync.ps1 pull -SkipInstall                       # 只铺配置，不跑 pnpm install
   pwsh -File sync.ps1 push -DeepVerify                        # 文件比较强制全量算哈希（默认大小+mtime 快筛）
@@ -32,6 +32,7 @@ param(
   [switch]$WorkspaceOnly,
   [switch]$SkipWorkspace,
   [switch]$SkipInstall,
+  # 兼容旧命令：现已无效果；跨版本 pull 默认保留本机启动配置，只同步可移植内容。
   [switch]$AllowVersionDrift,
   # 推送前强制全量重扫历史里的超大文件（默认只在首次或推送被拒时才扫，省 20s）
   [switch]$ScanHistory,
@@ -543,7 +544,7 @@ if ($Action -eq 'status') {
   }
   if ($app -and $contract) {
     if ($app -eq $contract) { Ok "版本一致：app = $app" }
-    else { Warn "版本不一致：本机 app = $app，仓库契约 = $contract（pull 会被拒绝，除非加 -AllowVersionDrift）" }
+    else { Warn "版本不一致：本机 app = $app，仓库契约 = $contract（pull 会保留本机启动配置，其余可移植内容继续同步）" }
   } elseif (-not $app) {
     Warn ("读不到本机 app 版本（{0}）：无法做版本校验" -f 'resources\app\package.json / app.asar')
   }

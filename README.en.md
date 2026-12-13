@@ -31,7 +31,7 @@ Based on [QcWyGm/dsh-config-sync-plugin](https://github.com/QcWyGm/dsh-config-sy
 - **Backs up before overwriting**: files about to be replaced or deleted go to `~/.dsh/backups/` first, so a wrong restore can itself be rolled back.
 - **Panel health check**: local / cloud badges (cloud re-checked every two minutes), version contract, bundle, dependencies, backup snapshots, last sync, and a to-do list with jump links.
 - **Safety boundaries**: browser profiles and credential stores are blocked at three independent layers (capture, upload, engine); three per-file size tiers (>100 MB skipped at capture, ≥95 MB dropped before commit, 50–95 MB warn only); both sides of a conflict are kept; path-traversal guards.
-- **Pending counts match the executor**: 12 groups on Windows, only the four groups the engine really syncs on macOS/Linux.
+- **Pending counts match the executor**: all three engines report the 12 groups they actually support; unsupported platform-specific sources are marked, not silently counted.
 - **Self-update**: checks the npm registry only (never GitHub) and downloads / installs from the panel.
 
 **Four keywords**: **configure** · **back up** · **sync** · **restore**.
@@ -46,35 +46,56 @@ Package name **`dsh-profile-config-sync`** (the npm package `dsh-config-sync` is
 |---|---|
 | npm | `npm i dsh-profile-config-sync` — **the same version the panel self-update checks**; the `latest` tag points at it |
 | Plugin market | Search “Config Backup & Sync” in the client's plugin market — `market-index.json` registers `source.type: npm`, so the online registry version is what gets installed |
-| Offline tgz | `pnpm add ./dsh-profile-config-sync-0.6.49.tgz` |
+| Offline tgz | `pnpm add ./dsh-profile-config-sync-<version>.tgz` |
 
-**Release status**: the latest release is [`v0.6.48`](https://github.com/huanyu-a/dsh-profile-config-sync/releases/tag/v0.6.48) (2026-11-28); 0.6.49 (macOS fixes) is verified on a local branch and not published yet; the repository is public and the npm package publishes alongside (`npm i dsh-profile-config-sync`).
+**Release status**: the current documented baseline is `v0.8.5` (see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
 
 ## HTTP route admission
 
-Every `/config-sync/*` route asks the Host Connection before the handler runs:
-`ctx.connection.requestRejection(request)` — DSH's own Host/Origin fence plus browser-session authentication,
-the same gate the GUI's `/api` channel uses. Only when the Host offers no `connection` service does the plugin fall
-back to its own `originAllowed` (loopback Host, cross-site and `Sec-Fetch-Site: cross-site` refused).
+Every `/config-sync/*` route now declares `auth: 'required'`. On DSH 0.3 the WebServer authenticates before the
+handler and passes the admitted owner Peer as the third argument; the plugin additionally checks
+`peer.principal.kind === 'owner'`, so guest Peers are refused.
+
+On older hosts such as 0.2.2-rc.5, whose `WebRoute` has no `auth` field, the handler detects
+`ctx.get('connection').admit` at runtime and obtains the Peer through the Host Connection's own Host/Origin
+fence and browser-session authentication. Without an owner Peer it returns 401/403; with no authentication
+service it returns 503 and **never falls back to trust based on `Origin` alone**.
 
 **Why this layer exists**: `webServer.register` is a bare HTTP carrier — the DSH docs say the carrier "owns no
 authentication or Origin policy", so route authentication belongs to the composition. Through 0.6.41 the plugin relied
 only on its own `originAllowed`, which treats a request without an `Origin` header as trustworthy; a bare
 `curl http://127.0.0.1:<port>/config-sync/status` (the Host port changes on every start; read `DSH_WEB_URL`) returned **200** and exposed repo paths, config digests and the pending
 list, and could trigger push or restore. The same request now answers **401**, and a refusal body carries only
-`{ ok: false, error: "unauthorized" | "forbidden" }` — no business fields.
+`{ ok: false, error: ... }` — no business fields.
 
-Because the gate depends on `requestRejection` / `connection.fetch`, `package.json` declares `engines.dsh: ">=0.2.2-rc.5"`.
-The floor is measured, not guessed: the admission APIs already exist in 0.2.2-rc.5 (`requestRejection` / `admit` in
-`dsh-client-connection/src/rpc-host.ts`), while DSH enforces `engines.dsh` at install and at profile startup — a fake
-plugin declaring `>=99.0.0` is refused with `incompatible-version` on a scratch profile — so `>=0.2.3` would lock out the
-machine currently running 0.2.2-rc.5. Once the runtime moves to 0.2.3+, the floor can be tightened in one line.
+`package.json` still declares `engines.dsh: ">=0.2.2-rc.5"`: the old host's `connection.admit`
+already exists, while the new host's route auth is an enhancement reached through
+capability detection. The floor is measured, not guessed; tighten it only when 0.2.2-rc.5 no longer matters.
 
 ## Known limits
 
 - **No mutex off Windows**: Windows capture/apply use a named mutex (`Lock-SyncRun`, exit code 3 for a second runner); the macOS/Linux engine has no such lock.
-- **The non-Windows engine covers 4 groups**: profile, global prompt, skills, presets. Sessions, plugin data and extra paths need the Windows build.
+- **Platform differences follow the panel's supported state**: the current engines cover all 12 groups; a platform-specific source that is unavailable is marked unsupported instead of being silently skipped.
 - **Browser profiles never enter the repo**: `browser-profiles`, `Login Data`, `Cookies` and friends are blocked at three layers.
+
+## Upgrading across DSH versions
+
+`profile/host-contract.json` (Windows root contract) or `profile/<platform>/host-contract.json` (the Node
+engine's per-platform lane) records which host version and platform produced a boot snapshot; it is not an
+install-time upper bound for the plugin. When pulling:
+
+- **Matching versions**: the profile configuration is applied with the historical semantics.
+- **Different versions**: keep this machine's bundle list, cordis patches, model configuration,
+  `pnpm-lock.yaml` / dependencies and `cordis.yml`; the repo's boot files are staged under
+  `~/.dsh/profile-from-cloud/raw/` for review. Portable content such as skills, prompts and presets keeps syncing.
+- **Legacy repo with no usable contract**: this machine's boot profile is kept and the repo boot files are
+  only staged for comparison; portable content still syncs, and historical sessions remain protected by the
+  session-log guard.
+
+The policy does not pretend that dropping a few experimental bundles makes a boot profile cross-version safe:
+host-bound services, old patches and lockfiles can still mismatch. It deliberately under-copies boot files on
+version drift. The plugin uses capability detection and public APIs, but **cannot guarantee every future
+breaking DSH change will work without a plugin update**.
 
 ---
 
@@ -84,14 +105,14 @@ Push once on machine A, pull once on machine B.
 
 ```
 Machine A ──────────────────────► remote (Gitee / GitHub / self-hosted) ──────► Machine B
-1 install the plugin                                                          1 install the SAME client version, launch once
+1 install the plugin                                                          1 install the client (same version preferred), launch once
 2 panel: local repo + cloud URL                                               2 install the plugin, same local repo + cloud URL
-3 click "init push"                                                           3 click "pull" (overwrites local config)
+3 click "init push"                                                           3 click "pull" (same-version applies boot config; version drift keeps this machine's boot profile)
 ```
 
 | Prerequisite | Requirement | Otherwise |
 |---|---|---|
-| Client version | **identical** on both machines (`profile\host-contract.json`) | pull reports a version mismatch; `-AllowVersionDrift` forces it |
+| Client version | **same version preferred** (`profile\host-contract.json` records the producer) | on a version difference, pull keeps this machine's boot profile and continues syncing portable content (no forced overwrite) |
 | Target `.dsh` | the client has been launched at least once | `[X] target profile does not exist`, pull exits |
 | Built-in runtime | `<AppRoot>\node.exe` or the client binary | sessions' `cwd` cannot be rewritten — **the session list will be empty** |
 | git | installed on both sides | `git.exe not found` |
@@ -190,7 +211,7 @@ All **12 groups are checked by default**; each group and each item can be unchec
 | plugin data | `plugin-data/` | one slot per plugin-owned directory |
 | extra paths | `extra/` | absolute paths you add |
 | workspaces | `workspace/` | every registered workspace |
-| sessions | `conversations/` | logs, attachments and projcache |
+| sessions | `conversations/` | logs, attachments and projcache (projcache is capture-only; restore skips it and the local host rebuilds it) |
 
 Scope is stored in `~\.dsh\config-sync-scope.json` (machine-local, only the deltas). An optional switch also deletes the cloud copy when you uncheck something — off by default.
 
@@ -218,7 +239,7 @@ Details (process detection, lock file, environment cleanup, exit codes): [docs/R
 
 The panel card shows the local version and the version on **npm only — GitHub is never checked**. Status is one of: up to date / update available / downloaded (in `~\.dsh\update-staging\`) / installed pending restart / check failed.
 
-- The version comes from npm's `dist-tags.latest`; the download URL and checksums come from that version's document (`dist.tarball` / `dist.integrity` / `dist.shasum`); release notes come from `version.json` inside the package. The old GitHub manifest sources (`gh-proxy` / `ghfast` / raw / API) are retired.
+- The version comes from npm's `dist-tags.latest`; the download URL and checksums come from that version's document (`dist.tarball` / `dist.integrity` / `dist.shasum`); release notes come from `release-notes.json` inside the package. The old GitHub manifest sources (`gh-proxy` / `ghfast` / raw / API) are retired.
 - **The checksum comes from the same source as the artifact.** The npm tarball is not the same byte stream as the GitHub release asset — measured: `npm pack` is byte-identical to the registry tarball, but both differ from the `pnpm pack` asset. Verifying an npm download against the packaging-time sha256 can therefore never succeed; the registry's own `integrity` (sha512 SRI) / `shasum` (sha1) is used instead.
 - The registry can be overridden (`updateRegistry` setting, or the `DSH_CONFIG_SYNC_NPM_REGISTRY` env var) — still npm-only, just a different registry.
 - Download and install are separate steps, and installing quits the client, backs up the old directory, overwrites and relaunches once.

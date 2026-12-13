@@ -33,7 +33,7 @@ DSH 的配置散在 `~/.dsh` 的十几处：profile、全局提示、Skills、Ag
 - **覆盖前留底**：将被覆盖或删除的本机文件先备份到 `~/.dsh/backups/`，选错档也能再回滚一层。
 - **面板体检**：本机 / 云端双徽标（云端每 2 分钟复查）、版本契约、bundle、依赖、备份快照、上次同步、待办跳转。
 - **安全边界**：浏览器剖面与凭据库在抓取、上传、引擎三处独立硬拦；单文件上限三档（>100 MB 抓取即跳过、≥95 MB 提交前剔除、50–95 MB 只警告）；冲突两侧留副本；路径遍历防护。
-- **待推送口径跟执行体一致**：Windows 按 12 组统计，macOS / Linux 只统计引擎真会同步的 4 组，不虚报。
+- **待推送口径跟执行体一致**：Windows / macOS / Linux 都按引擎实际支持的 12 组统计，不虚报。
 - **自更新**：只查 npm registry（不看 GitHub），面板内检查、下载、安装。
 
 **四个关键词**：**配置**（12 组按需抓取）· **备份**（仓库即快照，Git 有历史）· **同步**（一台推、一台拉）· **还原**（铺回本机，可回滚）。
@@ -63,7 +63,7 @@ DSH 的配置散在 `~/.dsh` 的十几处：profile、全局提示、Skills、Ag
 |---|---|
 | npm | `npm i dsh-profile-config-sync`（**已发布到与 GitHub Release 相同的版本**，`latest` 标签指的就是它） |
 | 插件市场 | 客户端「插件市场 → 发现」搜「配置备份与同步」（`market-index.json` 登记的 `source.type` 是 `npm`，装的就是 registry 上的在线版） |
-| 离线 tgz | `pnpm add ./dsh-profile-config-sync-0.6.49.tgz`（内网机器用这个） |
+| 离线 tgz | `pnpm add ./dsh-profile-config-sync-<版本>.tgz`（内网机器用这个） |
 
 **发布状态**：`v0.8.5`（修检查更新回归 + 更新后清理临时文件）已发布；`v0.8.4` 上传失败报原因 + 排队状态自愈 + 老客户端更新清单；`v0.8.3` 后台推送可叫停；`v0.8.2` 被占用文件不再中断推送；`v0.8.1` 模型共享补齐 PowerShell 侧；`v0.8.0` 模型配置跨机器共享（Node 侧）；`v0.7.6` 关掉开关后不再自动推拉；`v0.7.5` deleteCloud 跨引擎对齐 + 单项排除清旧副本；`v0.7.4` 反馈列表读全 + 根外路径体检剥注释；`v0.7.2` 工作区登记表双入口守护 + dry-run 计划修正；`v0.7.1` 修 Windows 自更新必失败；`v0.7.0` macOS 全面可用 + 平台分区。npm 同名包同步（`npm i dsh-profile-config-sync`）。多端测试安装：`pnpm add dsh-profile-config-sync@0.8.5`。
 
@@ -74,38 +74,53 @@ gh release create v<版本> dsh-profile-config-sync-<版本>.tgz \
   --repo huanyu-a/dsh-profile-config-sync --title "v<版本>" --notes-file <发布说明.md>
 # tag 与包名必须是同一个版本号，别像旧文档那样写成 v0.6.39 配 0.6.44 的包
 git tag -a v<版本> -m "v<版本>" && git push origin v<版本>
-# 发布后把仓库根的 version.json 更新到新版本并推上去：它随 npm 包一起发布（files 里有它），面板读的是包内那份
-# （version.json 不在 npm 包里，files 字段没有它）
+# 自更新只查 npm dist-tags.latest，发布说明从包内 release-notes.json 读；根 version.json 已废弃，不用再改
 ```
 
 装好后插件目录是 `<客户端根>\dsh-profile-config-sync-<ver>`，`appRoot` 留空时由插件位置反推客户端根。
 
 ## 面板路由的准入
 
-13 条 `/config-sync/*` 路由在进入处理器之前，先由宿主 Connection 判定：
-`ctx.connection.requestRejection(request)` —— DSH 官方的 Host/Origin 围栏加浏览器会话鉴权，
-和 GUI 自己的 `/api` 通道是同一套。宿主没有 `connection` 服务时（非 Web 载体），才退回插件自己的
-`originAllowed`（只认本机 Host、拒绝跨站与 `Sec-Fetch-Site: cross-site`）。
+13 条 `/config-sync/*` 路由都显式声明 `auth: 'required'`。DSH 0.3 的 WebServer 会在进入
+handler 之前完成认证，并把已认证的 owner Peer 作为第三个参数传入；插件再确认
+`peer.principal.kind === 'owner'`，拒绝访客 Peer。
+
+对 0.2.2-rc.5 这类 WebServer 还没有 `auth` 字段的旧宿主，路由 handler 会在运行时检测
+`ctx.get('connection').admit`，用宿主 Connection 自己的 Host/Origin 围栏与浏览器会话鉴权
+取得 Peer；拿不到 owner Peer 就返回 401/403。没有认证服务时返回 503，**绝不退回只看
+`Origin` 的旧逻辑**。
 
 **为什么要有这一层**：`webServer.register` 只是裸 HTTP 载体，DSH 文档写得很直白——
 「The carrier owns no authentication or Origin policy」，路由鉴权是组合层的责任。
 0.6.41 及之前只靠插件自己写的 `originAllowed`：缺 `Origin` 头的请求（本机任意进程、`curl`）
-会被当成可信来源放行，实测裸 `curl http://127.0.0.1:<端口>/config-sync/status` 返回 **200**（宿主端口每次启动会变，取 `DSH_WEB_URL`），
-能读到仓库路径、配置摘要、待同步清单，也能触发推送与还原。
-现在同一请求得到 **401**，拒绝响应体只有 `{ ok: false, error: "unauthorized" | "forbidden" }`，不含任何业务字段。
+会被当成可信来源放行，实测裸 `curl http://127.0.0.1:<端口>/config-sync/status` 返回 **200**
+（宿主端口每次启动会变，取 `DSH_WEB_URL`），能读到仓库路径、配置摘要、待同步清单，也能触发推送与还原。
+现在同一请求得到 **401**，拒绝响应体只有 `{ ok: false, error: ... }`，不含任何业务字段。
 
-因为依赖 `requestRejection` / `connection.fetch` 这组准入接口，`package.json` 声明了 `engines.dsh: ">=0.2.2-rc.5"`。
-这个下限是量出来的，不是拍的：准入接口在 0.2.2-rc.5 的源码里已经在（`dsh-client-connection/src/rpc-host.ts` 的 `requestRejection` / `admit`），
-而 DSH 在安装与 profile 启动时都强制检查 `engines.dsh`（拿一个声明 `>=99.0.0` 的假插件在临时 profile 上就能复现 `incompatible-version` 拒绝），
-所以写 `>=0.2.3` 会把正跑着 0.2.2-rc.5 的机器直接挡在门外。等运行时升到 0.2.3+ 之后，这个下限可以一行收紧。
+`package.json` 仍声明 `engines.dsh: ">=0.2.2-rc.5"`：旧宿主的 `connection.admit`
+已经存在，新宿主的 route auth 是能力检测后使用的增强路径。这个下限是量出来的，不是拍的；
+等不再需要支持 0.2.2-rc.5 时才可以收紧。
 
-自检里有专门的一套（`route-admission`，16 条断言）：13 条路由在 403 / 401 / 放行 / 无 connection 四种情形下逐一验证，
-并做结构断言「每条 `webServer.register` 的 handler 都套了准入」，防止以后新增路由时漏掉这一层。
+自检里对 13 条路由做了注册断言，并验证跨站请求、访客 Peer 与 owner Peer 的放行/拒绝。
 ## 已知限制
 
 - **非 Windows 没有互斥**：Windows 的 capture / apply 走 `Lock-SyncRun`（命名 Mutex），同一 `~/.dsh` 并发时后来者以退出码 3 结束；macOS / Linux 的引擎没有这层锁，两个动作同时跑仍可能撞文件。
-- **非 Windows 引擎只覆盖 4 组**：profile / 全局提示 / Skills / 预设；会话记录、插件数据、额外路径要 Windows 版。
+- **平台差异以面板 supported 状态为准**：当前三端引擎都覆盖 12 组；个别平台特有源若不可用，面板会标 unsupported，不会假装同步。
 - **浏览器剖面永不入库**：`browser-profiles` / `Login Data` / `Cookies` 等路径段三处硬拦（见[插件数据](#plugindata)）。
+
+## 跨 DSH 版本升级
+
+`profile/host-contract.json`（Windows 根契约）或 `profile/<平台>/host-contract.json`（Node 引擎按平台分区）
+只记录「这份启动配置由哪个宿主版本、哪个平台写出」，不表示插件只能装在那个版本上。
+拉取时：
+
+- **版本一致**：按原来的语义应用 profile 配置。
+- **版本不同**：保留本机的 bundle 清单、cordis 补丁、模型配置、`pnpm-lock.yaml` / 依赖与 `cordis.yml`；
+  仓库里的启动配置只暂存到 `~/.dsh/profile-from-cloud/raw/` 供人工比对。Skills、全局提示、预设等可移植内容继续同步。
+- **旧仓库没有可用契约**：同样保留本机启动配置，仓库里的启动文件只暂存供人工比对；可移植内容继续同步，历史会话另由会话日志护栏保护。
+
+这套策略不会假装「删掉几个实验性 bundle 就跨版本兼容」：宿主内置服务、旧补丁和 lockfile 仍可能不匹配，
+因此跨版本时宁可少覆盖启动配置。插件通过能力检测使用公开 API，但**不能保证 DSH 未来所有破坏性改动都无需更新插件**。
 
 ---
 
@@ -117,16 +132,16 @@ git tag -a v<版本> -m "v<版本>" && git push origin v<版本>
 
 ```
 源机器 A ──────────────────────► 远端（Gitee / GitHub / 自建） ──────► 目标机器 B
-1 装插件（tgz 或市场）                                              1 装「同版本」客户端并启动一次
+1 装插件（tgz 或市场）                                              1 装客户端并启动一次（最好同版本）
 2 面板填 本机仓库 + 云端地址                                        2 装插件，填同一对本机仓库 + 云端地址
-3 点「初始化推送」                                                 3 点「拉取」（会用仓库版本覆盖本机配置）
+3 点「初始化推送」                                                 3 点「拉取」（同版本覆盖启动配置；跨版本保留本机）
 ```
 
 **前置条件**（缺一项就卡住）：
 
 | 项 | 要求 | 不满足时 |
 |---|---|---|
-| 客户端版本 | 两台**同版本**（`profile\host-contract.json` 校验） | 拉取报 `版本不一致`，加 `-AllowVersionDrift` 才能强铺 |
+| 客户端版本 | 推荐**同版本**（`profile\host-contract.json` 记录产出版本） | 版本不同时拉取保留本机启动配置，继续同步可移植内容（不再强铺旧 profile） |
 | 目标机器 `.dsh` | 至少启动过一次客户端 | `[X] 目标 profile 不存在`，拉取直接退出 |
 | 内置运行时 | `<AppRoot>\node.exe` 或客户端本体 | `本机没有可用的内置运行时` → 会话 cwd 改不了，**会话列表是空的** |
 | git | 两端都装 | `找不到 git.exe` |
@@ -238,7 +253,7 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 |---|---|---|
 | `workspace\workspace-registry.json` | 每个工作区落点（已写成 `{{APP_ROOT}}/xxx`） | 拉取时展开成本机路径 |
 | `conversations\sessions\...\session.v4.jsonl.zstd` | 会话日志首帧的 `cwd` | 重写首帧，其余帧一字节不动（靠 Node 解 zstd；找不到执行器时**宁可不铺**） |
-| `conversations\session_projcache\<id>.json` | `record.identity.cwd` | 按登记表 `sessionIds` 反查本机位置再改写；漏这步的症状是「工作区能列出来、点开历史会话指着对方机器的目录」 |
+| `conversations\session_projcache\<id>.json` | `record.identity.cwd` | 推送时保留作存量兼容；**拉取不还原**，由本机宿主从会话日志重建（避免带入另一台机器的 token 计量状态） |
 
 - 推断规则：按登记表的标题/槽位/相对结构在本机展开，**不靠猜盘符**；推断不出来就不改，留给面板提示。
 - 推送侧报告分两组：`scope: config`（配置文件里的路径）与 `scope: data`（`workspace\`、`conversations\` 里还指着对方的记录），面板分两列、都能逐条采纳。
@@ -418,7 +433,7 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 | 橙色「已安装，待重启」 | 运行中装过但没重启 |
 | 红色「检查失败」 | npm 读不到，附「检查更新」列出失败原因 |
 
-- **只查 npm**：版本取 `dist-tags.latest`（几十字节），下载地址与校验值取该版本单版本文档的 `dist.tarball` / `dist.integrity` / `dist.shasum`，发布说明取包内 `version.json`。GitHub 的 raw / API / gh-proxy / ghfast 四条清单源已整体退休。
+- **只查 npm**：版本取 `dist-tags.latest`（几十字节），下载地址与校验值取该版本单版本文档的 `dist.tarball` / `dist.integrity` / `dist.shasum`，发布说明取包内 `release-notes.json`。GitHub 的 raw / API / gh-proxy / ghfast 四条清单源已整体退休。
 - **校验值与被校验物同源**：npm 上的 tarball 与 GitHub release 资产**不是同一份字节流**（实测 `npm pack` 与 registry 上的 tarball 逐字节一致，但与 `pnpm pack` 的资产不同）。所以校验用 registry 自己给的 `integrity`（sha512 SRI）/ `shasum`（sha1），不用打包时算的 sha256 —— 后者对 npm 下载必然对不上。
 - **registry 可换镜像**：设置 `updateRegistry` 或环境变量 `DSH_CONFIG_SYNC_NPM_REGISTRY`。换了也仍然只查 npm（只是换了个 registry）。
 - **下载与安装分开**：下载只落 `update-staging` 并校验，宿主不碰插件目录；点安装才退出 → 备份旧目录 → 覆盖 → 自动拉起，全程只重启一次（运行中覆盖会让宿主把面板卸载掉，0.3.4–0.3.6 踩过）。

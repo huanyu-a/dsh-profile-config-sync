@@ -606,7 +606,10 @@ $SyncExtraHardMaxBytes = 104857600
 # 会让 0.6.12 新增的 browser-profiles 规则整条失效 —— 那目录里有 3,696 个文件 / 297MB，含密码库。
 # 这两个字段可以在面板里删改某一条，但下面这些名字不允许消失。
 $SyncExtraMandatorySkipDirs = @(
-  'browser-profiles'
+  'browser-profiles',
+  # 跨版本 / 跨机暂存区：里面是云端原样的启动文件或待人工 link 的插件，
+  # 不属于本机插件数据，绝不能再被 capture 当成插件槽上传。
+  'profile-from-cloud', 'prompt-from-cloud', 'local-plugins-restore'
 )
 $SyncExtraMandatoryExcludes = @(
   'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State',
@@ -639,7 +642,7 @@ function Test-BlockedProfilePath([string]$rel) {
 $SyncExtraDefaultSkipDirs = @(
   'profiles', 'skills', '.agent-presets', 'storages', 'sessions', 'attachments', 'logs', 'backups',
   'update-staging', 'electron', 'dsh-runtimes', 'dsh-market', '.dsh-plugin-market', 'dsh-session-manager',
-  'browser-profiles', 'im', 'node_modules'
+  'browser-profiles', 'im', 'node_modules', 'profile-from-cloud', 'prompt-from-cloud', 'local-plugins-restore'
 )
 
 $SyncExtraDefaultExclude = @(
@@ -1384,6 +1387,15 @@ function Test-SessionLogFile([string]$relOrName) {
   return ($leaf -match '^session(\.[A-Za-z0-9]+)*\.jsonl(\.zstd)?$')
 }
 
+# 会话 SQLite 及其 sidecar 不能跨机搬运：WAL/SHM 是进程相关状态，
+# 数据库还会被新宿主升级成旧版本打不开的格式。与 Node 侧 isSessionDatabase 对齐。
+function Test-SessionDatabaseFile([string]$relOrName) {
+  if (-not $relOrName) { return $false }
+  $rel = $relOrName -replace '\\', '/'
+  if ($rel -match '(^|/)\.segments(/|$)') { return $true }
+  return ($rel -match '\.(sqlite3?|db3?)(-(wal|shm|journal))?$')
+}
+
 function Get-SessionLogGuardPath([string]$scriptRoot, [string]$repoRoot) {
   foreach ($base in @($scriptRoot, $repoRoot)) {
     if (-not $base) { continue }
@@ -1409,6 +1421,17 @@ function Invoke-SessionLogGuard {
   $res = [ordered]@{ Ok = $true; Total = 0; Take = 0; Merge = 0; Keep = 0; Failed = 0; Results = @(); Skipped = $true; Reason = '' }
   if (-not $Jobs -or @($Jobs).Count -eq 0) { $res.Reason = '没有需要带护栏写入的会话日志'; return $res }
   $jobs = @($Jobs)
+  if ($BackupDir -and $RepoRoot) {
+    try {
+      $backupFull = [IO.Path]::GetFullPath($BackupDir).TrimEnd('\', '/')
+      $repoFull = [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/')
+      if ($backupFull.Equals($repoFull, [StringComparison]::OrdinalIgnoreCase) -or
+          $backupFull.StartsWith($repoFull + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        $res.Reason = '会话日志备份目录落在仓库内，拒绝写入'
+        return $res
+      }
+    } catch { }
+  }
 
   $helper = Get-SessionLogGuardPath $ScriptRoot $RepoRoot
   if (-not $helper) {
@@ -1468,7 +1491,8 @@ function Invoke-SessionLogGuard {
 function Write-SessionLogGuardReport($Guard, [string]$DshHome, [string]$Verb) {
   if (-not $Guard) { return }
   if ($Guard.Skipped) {
-    Warn ('会话日志 seq 护栏本次未启用（{0}）：退回整文件覆盖' -f $Guard.Reason)
+    Warn ('会话日志 seq 护栏本次未启用（{0}）：跳过会话日志同步，不整文件覆盖' -f $Guard.Reason)
+    if ($DshHome) { Add-SyncNotice -Kind 'failed' -Path 'sessions' -Reason ('会话日志护栏不可用，本次未同步会话日志：' + [string]$Guard.Reason) }
     return
   }
   Ok ('会话日志 seq 对账（{0}）：核对 {1} 个、覆盖 {2} 个、求并集 {3} 个、保留本机 {4} 个' -f $Verb, $Guard.Total, $Guard.Take, $Guard.Merge, $Guard.Keep)

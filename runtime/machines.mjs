@@ -191,7 +191,7 @@ export function checkMachineCompatibility(machine, contract) {
   const m = machine || {}
   const c = contract || {}
   if (!c.appVersion) {
-    return { compatible: true, level: 'ok', reason: 'no-contract' }
+    return { compatible: true, level: 'warn', reason: 'no-contract' }
   }
   if (m.dshVersion && c.appVersion && m.dshVersion !== c.appVersion) {
     const mine = majorOf(m.dshVersion)

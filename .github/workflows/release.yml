@@ -109,6 +109,12 @@ jobs:
       - name: Check the WebDAV channel
         run: node tools/webdav-selftest.mjs
 
+      # Session logs are synthetic here too: this suite never touches a real
+      # DSH_HOME, so it can run on a bare runner and protects the zstd/seq
+      # guard on the release path.
+      - name: Check session-log compatibility
+        run: node tools/session-compat-selftest.mjs
+
       # The published tarball is what users install. Assert it contains the
       # cross-platform runtime, or a green pipeline ships a package that cannot
       # sync on macOS / Linux.

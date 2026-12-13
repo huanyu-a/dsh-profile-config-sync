@@ -10,43 +10,56 @@
 //      仓库里已登记工作区一律用稳定名 `--ws-<workspaceId>--`（ID 跨机不变），
 //      im 用 `--im--`，对不上工作区的按原名穿透（passthrough）。
 //   2. `conversations/session-index.json` 记「仓库目录名 ↔ workspaceId」，apply 靠它反推
-//      本机目录名；本机认不出的 ID 就照仓库名铺（原机再用时仍可认）。
-//   3. 四块数据字节保真：sessions / attachments / storages/session_projcache/sessions /
-//      storages/vision_router_session_policy/policies。
+//      本机目录名；认不出的 ID 不写入活动的会话目录。
+//   3. 投影缓存只作为存量快照抓取，不铺到别的宿主；由宿主自行重建。
 //   4. 默认工作区（`*-default-workspace--`）永远不参与同步。
-//   5. 会话日志（`session*.jsonl(.zstd)`）**不能整文件覆盖**：两台机器各自 append 出不同
-//      lineage 时，覆盖会让一方事件整段消失，DSH 启动报 `seq gap`。所以走
-//      tools/session-log-guard.mjs 的 decide()；护栏不可用时退回整文件覆盖，并把这件事
-//      写进 notes（绝不静默）。
+//   5. 会话日志用自带的护栏对账。冲突、未知格式或对账失败时保留两边，绝不退回整文件覆盖。
 
-import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { tmpdir } from 'node:os'
-import { dirname, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { decide, reconcileSessionLog } from './tools/session-log-guard.mjs'
 
 const BS = sep
 /** 会话数据块：本机源 → 仓库目标（仓库内一律用 / 分隔）。 */
 export const CONVERSATION_BLOCKS = [
   { src: ['sessions'], dst: 'sessions', remap: true },
   { src: ['attachments'], dst: 'attachments', remap: false },
-  { src: ['storages', 'session_projcache', 'sessions'], dst: 'session_projcache', remap: false },
+  // Projection cache is derived from the authoritative session event log.
+  // Keep capturing it for old-repo interop, but never apply a peer's stale cache.
+  { src: ['storages', 'session_projcache', 'sessions'], dst: 'session_projcache', remap: false, apply: false },
   { src: ['storages', 'vision_router_session_policy', 'policies'], dst: 'vision_router_session_policy', remap: false },
 ]
 
-/**
- * 本机会话目录名编码。
- *
- * 与 capture.ps1 的 Get-SessionDirName 一致，但**先去掉开头的分隔符**：POSIX 的绝对路径
- * 是 `/Users/...`，照字符表把 `/` 换成 `-` 会多出一个前导横线（`---Users-…--`），
- * 而 DSH 自己的目录名是 `--Users-…--` —— 差这一个字符，工作区映射就全线对不上，
- * 所有会话目录都会退化成 passthrough（0.6.49 实测）。Windows 的 `D:\…` 不受影响。
- */
+/** 与 DSH JSONL 持久层的项目键一致：按 UTF-16 编码，合并分隔符，限制组件长度。 */
 export function sessionDirName(path) {
+  const raw = String(path || '')
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  const slug = readable.replace(/^-+/, '') || 'root'
+  return `--${slug.slice(0, 251)}--`
+}
+
+/** 旧版同步器用 Unicode code point；捕获时也识别这种目录，但还原使用宿主的目录键。 */
+function legacySessionDirName(path) {
   let out = '--'
   for (const ch of String(path || '').replace(/^[\\/]+/, '')) {
     const c = ch.codePointAt(0)
-    if (c === 58) continue                        // ':' 丢弃（Windows 盘符不要）
+    if (c === 58) continue
     if (c === 92 || c === 47) { out += '-'; continue }
     if (c < 128) out += ch
     else out += '~' + c.toString(16).toUpperCase().padStart(4, '0')
@@ -71,18 +84,36 @@ export function isDefaultWorkspaceDir(name) {
 /** 会话日志文件（要过 seq 护栏的那类），与 dsh-sync-common.ps1 的 Test-SessionLogFile 一致。 */
 export function isSessionLogFile(relOrName) {
   const leaf = String(relOrName || '').split(/[\\/]/).pop() || ''
-  return /^session(\.[A-Za-z0-9]+)*\.jsonl(\.zstd)?$/.test(leaf)
+  return /^session(\.[A-Za-z0-9]+)*\.jsonl(\.zstd)?$/i.test(leaf)
 }
 
-function sha1File(p) {
-  try { return createHash('sha1').update(readFileSync(p)).digest('hex') } catch { return '' }
+/** SQLite persistence and journal artifacts are not portable session logs. */
+function isSessionDatabaseFile(relOrName) {
+  const leaf = String(relOrName || '').split(/[\\/]/).pop() || ''
+  return /(^|[\\/])\.segments(?:$|[\\/])/i.test(String(relOrName || ''))
+    || /\.(?:sqlite|sqlite3|db|db3)(?:-(?:wal|shm|journal))?$/i.test(leaf)
+}
+
+// 备份只能在仓库外。已存在的符号链接也要计入，避免本地备份被当作同步内容上传。
+function resolvedLocation(file) {
+  const path = resolve(file)
+  try { return realpathSync(path) } catch (e) {
+    if (e.code !== 'ENOENT' || dirname(path) === path) throw e
+    return join(resolvedLocation(dirname(path)), basename(path))
+  }
+}
+
+function localLogBackupDir(dir, repoRoot) {
+  const rel = relative(resolvedLocation(repoRoot), resolvedLocation(dir))
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel) ? dir : ''
 }
 
 function sameContent(a, b) {
   try {
     const sa = statSync(a), sb = statSync(b)
     if (sa.size !== sb.size) return false
-    return sha1File(a) === sha1File(b)
+    const hash = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
+    return hash(a) === hash(b)
   } catch { return false }
 }
 
@@ -98,7 +129,7 @@ function listFiles(root) {
     try { names = readdirSync(dir, { withFileTypes: true }) } catch { return }
     for (const e of names) {
       const abs = join(dir, e.name)
-      if (e.isDirectory()) walk(abs)
+      if (e.isDirectory() && !e.name.startsWith('.sync-session-')) walk(abs)
       else if (e.isFile()) out.push(abs)
     }
   }
@@ -118,6 +149,8 @@ export function readWorkspaceMap(dshHome) {
         const p = val && typeof val.path === 'string' ? val.path : ''
         if (!p) continue
         encToId.set(sessionDirName(p), id)
+        const oldName = legacySessionDirName(p)
+        if (!encToId.has(oldName)) encToId.set(oldName, id)
         pathById.set(id, p)
       }
     }
@@ -160,10 +193,11 @@ function planDirs({ dshHome, encToId, pathById, scope, useRepoDirs }) {
   let names = []
   try { names = readdirSync(sessionsRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort() } catch { names = [] }
 
+  const repoDirs = new Set()
+
   for (const name of names) {
     if (isDefaultWorkspaceDir(name)) { notes.push(`默认工作区不参与同步，跳过：${name}`); continue }
     const wsId = encToId.get(name) || ''
-    if (wsId && scope && scope.enabled === false) { /* 整组关掉由上层处理 */ }
     if (wsId && !workspaceEnabled(scope, wsId)) {
       skipLocal.add(name)
       for (const sub of listDirNames(join(sessionsRoot, name))) skipSids.add(sub)
@@ -173,7 +207,8 @@ function planDirs({ dshHome, encToId, pathById, scope, useRepoDirs }) {
     if (wsId) {
       const repoDir = repoSessionDirName('ws', wsId, name)
       localToRepo.set(name, repoDir)
-      entries.push({ dir: repoDir, workspaceId: wsId })
+      if (!repoDirs.has(repoDir)) entries.push({ dir: repoDir, workspaceId: wsId })
+      repoDirs.add(repoDir)
     } else if (imDirName && name === imDirName) {
       const repoDir = repoSessionDirName('im', '', name)
       localToRepo.set(name, repoDir)
@@ -222,13 +257,25 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
   const notes = []
   let files = 0
   let bytes = 0
+  if (scope?.enabled === false) return { ok: true, files, bytes, changed, errors, notes }
 
   const { encToId, pathById } = readWorkspaceMap(dshHome)
   const plan = planDirs({ dshHome, encToId, pathById, scope, useRepoDirs: true })
   notes.push(...plan.notes)
+  const excludedIds = Array.isArray(scope?.excluded) ? scope.excluded : []
+  const excludedRepoDirs = new Set(excludedIds.map((id) => repoSessionDirName('ws', id, '')))
+  for (const dir of plan.skipLocal) excludedRepoDirs.add(dir)
 
   mkdirSync(convDir, { recursive: true })
-  if (writeIndexIfChanged(convDir, plan.entries)) changed.push('conversations/session-index.json')
+  // 某台旧宿主少了新代际或另一台机器的日志，缺席并不表示删除。
+  // 保留这些目录的原索引，保证以后拉取仍能反查工作区。
+  const entries = new Map(plan.entries.map((entry) => [entry.dir, entry]))
+  for (const entry of readConversationIndex(convDir)) {
+    if (entries.has(entry.dir) || excludedRepoDirs.has(entry.dir) || isDefaultWorkspaceDir(entry.dir)
+      || (entry.workspaceId && !workspaceEnabled(scope, String(entry.workspaceId)))) continue
+    if (existsSync(join(convDir, 'sessions', entry.dir))) entries.set(entry.dir, entry)
+  }
+  if (writeIndexIfChanged(convDir, [...entries.values()])) changed.push('conversations/session-index.json')
 
   for (const block of CONVERSATION_BLOCKS) {
     const srcRoot = join(dshHome, ...block.src)
@@ -242,6 +289,8 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
       // 运行期锁文件不进仓库：`session.lock` 只是「这个会话正被某个进程打开」的标记，
       // 铺到另一台机器上会变成一条指向不存在的 pid 的陈旧锁，DSH 可能据此以为会话在占用。
       if (/(^|\/)session\.lock$/.test(relLocal)) continue
+      // 附件块里的 .db 可能是用户真实附件；只有会话/缓存/策略块里的 SQLite 才是运行态，跨机必跳过。
+      if (block.dst !== 'attachments' && isSessionDatabaseFile(relLocal)) continue
       const parts = relLocal.split('/')
       if (parts.length > 1 && isDefaultWorkspaceDir(parts[0])) continue
       if (block.remap && parts.length > 1 && plan.skipLocal.has(parts[0])) continue
@@ -250,16 +299,31 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
         if (plan.skipSids.has(sid)) continue
       }
       if (block.remap && plan.localToRepo.has(parts[0])) parts[0] = plan.localToRepo.get(parts[0])
-      wanted.set(parts.join('/'), abs)
+      const rel = parts.join('/')
+      const sources = wanted.get(rel) || []
+      sources.push(abs)
+      wanted.set(rel, sources)
     }
 
     // 写：内容一致就不动（避免每次 capture 都把整棵会话树刷一遍）
-    for (const [rel, abs] of wanted) {
+    for (const [rel, sources] of wanted) {
       const dst = join(dstRoot, rel.split('/').join(BS))
+      if (sources.length > 1 && sources.some((source) => !sameContent(source, sources[0]))) {
+        errors.push(`conversations/${block.dst}/${rel}: 同一工作区旧目录与新目录有不同内容，仓库与本机原件均保留`)
+        continue
+      }
+      const abs = sources[0]
       if (existsSync(dst) && sameContent(abs, dst)) continue
       try {
-        mkdirSync(dirname(dst), { recursive: true })
-        copyFileSync(abs, dst)
+        if (block.remap && isSessionLogFile(rel)) {
+          const backupDir = localLogBackupDir(join(dshHome, 'backups', 'session-sync-capture', dirname(rel)), repoRoot)
+          const verdict = reconcileSessionLog(abs, dst, { backupDir })
+          if (!verdict.ok) { errors.push(`conversations/${block.dst}/${rel}: ${verdict.detail}`); continue }
+          if (!verdict.wrote) continue
+        } else {
+          mkdirSync(dirname(dst), { recursive: true })
+          copyFileSync(abs, dst)
+        }
         files += 1
         bytes += statSync(dst).size
         changed.push(`conversations/${block.dst}/${rel}`)
@@ -267,10 +331,13 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
         errors.push(`conversations/${block.dst}/${rel}: ${(e && e.message) || e}`)
       }
     }
-    // 镜像删除：本机没有的，仓库里也删（scope 取消勾选的工作区按同一规则处理）
+    // 会话日志不是整目录镜像；只有明确排除的工作区仍按原规则从镜像剔除。
     for (const abs of listFiles(dstRoot)) {
       const rel = relative(dstRoot, abs).split(BS).join('/')
       if (wanted.has(rel)) continue
+      if (block.dst !== 'attachments' && isSessionDatabaseFile(rel)) continue
+      if (block.remap && isSessionLogFile(rel) && !excludedRepoDirs.has(rel.split('/')[0])
+        && !isDefaultWorkspaceDir(rel.split('/')[0])) continue
       try {
         rmSync(abs, { force: true })
         files += 1
@@ -284,15 +351,24 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
   return { ok: errors.length === 0, files, bytes, changed, errors, notes }
 }
 
+function readConversationIndex(convDir) {
+  try {
+    const doc = JSON.parse(readFileSync(join(convDir, 'session-index.json'), 'utf8').replace(/^\uFEFF/, ''))
+    return Array.isArray(doc?.entries) ? doc.entries.filter((e) => e && typeof e.dir === 'string'
+      && e.dir && e.dir !== '.' && e.dir !== '..' && !/[\\/:\0]/.test(e.dir)) : []
+  } catch { return [] }
+}
+
 /**
  * 把仓库里的会话记录铺回本机。
  *
  * 会话日志走 seq 护栏：本机与仓库都有且不同时，先问护栏「谁更全 / 要不要并集」，
  * 它说不能写（坏档）就跳过这一个文件并记进 errors，其余继续。
  */
-export function applyConversations({ repoRoot, dshHome, scope = null, backupRoot = '', dryRun = false, guardScript = '' } = {}) {
+export function applyConversations({ repoRoot, dshHome, scope = null, backupRoot = '', dryRun = false } = {}) {
   const convDir = join(repoRoot, 'conversations')
   const result = { ok: true, copied: 0, skipped: 0, conflicts: [], errors: [], notes: [] }
+  if (scope?.enabled === false) return result
   if (!existsSync(convDir)) { result.notes.push(`仓库里没有 ${convDir}，跳过会话还原`); return result }
 
   const { encToId, pathById } = readWorkspaceMap(dshHome)
@@ -303,79 +379,80 @@ export function applyConversations({ repoRoot, dshHome, scope = null, backupRoot
     if (plan.skipLocal.has(localDir)) skipRepoDirs.add(plan.localToRepo.get(localDir))
   }
 
-  // session-index.json：仓库目录名 → 本机目录名（认不出的 ID 照原名铺）
-  let entries = []
-  try {
-    const idx = JSON.parse(readFileSync(join(convDir, 'session-index.json'), 'utf8'))
-    entries = Array.isArray(idx.entries) ? idx.entries : []
-  } catch { /* 没有索引就靠目录名反推 */ }
+  // session-index.json：仓库目录名 → 本机目录名与 cwd。
   const fromIndex = new Map()
-  for (const e of entries) {
-    const repoDir = String(e.dir || '')
-    if (!repoDir) continue
+  const unknownDirs = new Set()
+  for (const e of readConversationIndex(convDir)) {
+    const repoDir = e.dir
     if (e.workspaceId && !workspaceEnabled(scope, String(e.workspaceId))) { skipRepoDirs.add(repoDir); result.notes.push(`跳过（未勾选同步）该工作区的会话：${repoDir}`); continue }
-    const localPath = e.workspaceId ? plan.pathById.get(String(e.workspaceId)) : ''
-    if (localPath) { fromIndex.set(repoDir, sessionDirName(localPath)); continue }
-    if (e.special === 'im') { fromIndex.set(repoDir, sessionDirName(plan.imLocal)); continue }
-    fromIndex.set(repoDir, repoDir)
+    const cwd = e.special === 'im' ? plan.imLocal : e.workspaceId ? plan.pathById.get(String(e.workspaceId)) : ''
+    if (cwd && isAbsolute(cwd)) fromIndex.set(repoDir, { dir: sessionDirName(cwd), cwd })
+    else if (e.workspaceId) unknownDirs.add(repoDir)
   }
   const mapFirst = (rel) => {
     const parts = rel.split('/')
-    if (parts.length < 2) return rel
+    if (parts.length < 2) return { rel, cwd: '' }
     const repoDir = parts[0]
     if (skipRepoDirs.has(repoDir)) return null
-    const localDir = fromIndex.get(repoDir) || repoToLocal.get(repoDir) || repoDir
+    const indexed = fromIndex.get(repoDir)
+    const localDir = indexed?.dir || repoToLocal.get(repoDir) || repoDir
+    if (!indexed && localDir === repoDir && (unknownDirs.has(repoDir) || /^--ws-.*--$/.test(repoDir))) {
+      result.notes.push(`${rel}: 工作区在本机未登记，会话保留在仓库`)
+      return null
+    }
     if (isDefaultWorkspaceDir(localDir)) return null
     parts[0] = localDir
-    return parts.join('/')
+    const cwd = indexed?.cwd || plan.pathById.get(encToId.get(localDir)) || (localDir === plan.imDirName ? plan.imLocal : '')
+    return { rel: parts.join('/'), cwd: cwd && isAbsolute(cwd) ? cwd : '' }
   }
-
-  const guard = guardScript && existsSync(guardScript) ? guardScript : ''
-  if (!guard) result.notes.push('会话日志护栏不可用（tools/session-log-guard.mjs 找不到）：日志按整文件覆盖，两台机器同时写同一会话可能丢事件')
 
   for (const block of CONVERSATION_BLOCKS) {
     const srcRoot = join(convDir, block.dst)
     if (!existsSync(srcRoot)) continue
+    if (block.apply === false) {
+      result.notes.push('跳过外部会话投影缓存，由本机宿主重建')
+      continue
+    }
     for (const abs of listFiles(srcRoot)) {
       const relRepo = relative(srcRoot, abs).split(BS).join('/')
       // 仓库里可能还留着老版本抓进去的 session.lock：铺回去会变成陈旧锁，直接跳过
       if (/(^|\/)session\.lock$/.test(relRepo)) continue
+      if (block.dst !== 'attachments' && isSessionDatabaseFile(relRepo)) { result.skipped += 1; continue }
       let rel = relRepo
+      let cwd = ''
       if (block.remap) {
-        rel = mapFirst(relRepo)
-        if (rel === null) { result.skipped += 1; continue }
+        const mapped = mapFirst(relRepo)
+        if (mapped === null) { result.skipped += 1; continue }
+        rel = mapped.rel
+        cwd = mapped.cwd
       }
       const dst = join(dshHome, ...block.src, ...rel.split('/').join(BS).split(BS))
-      if (existsSync(dst) && sameContent(abs, dst)) { result.skipped += 1; continue }
-      if (dryRun) { result.copied += 1; continue }
       try {
+        if (block.remap && isSessionLogFile(rel)) {
+          const base = backupRoot || join(dshHome, 'backups', 'session-sync-apply')
+          const backupDir = dryRun ? '' : localLogBackupDir(join(base, 'session-log-guard', dirname(rel)), repoRoot)
+          const verdict = reconcileSessionLog(abs, dst, { backupDir, dryRun, targetCwd: cwd })
+          if (!verdict.ok) {
+            result.errors.push(`conversations/${block.dst}/${relRepo}: ${verdict.detail}`)
+            result.conflicts.push(`conversations/${block.dst}/${relRepo}`)
+            result.skipped += 1
+          } else if (verdict.wrote || verdict.wouldWrite) {
+            result.copied += 1
+            if (verdict.backup) result.conflicts.push(`conversations/${block.dst}/${relRepo}`)
+          } else result.skipped += 1
+          continue
+        }
+        if (existsSync(dst) && sameContent(abs, dst)) { result.skipped += 1; continue }
+        if (dryRun) { result.copied += 1; continue }
         mkdirSync(dirname(dst), { recursive: true })
         // 覆盖前留底（和其它组的 apply 一样：不静默丢本机内容）
-        if (backupRoot && existsSync(dst) && !sameContent(abs, dst)) {
-          const bk = join(backupRoot, block.dst, relRepo.split('/').join(BS))
+        if (backupRoot && existsSync(dst)) {
+          const dir = localLogBackupDir(backupRoot, repoRoot)
+          if (!dir) throw new Error('不能把会话数据备份写入同步仓库')
+          const bk = join(dir, block.dst, relRepo.split('/').join(BS))
           mkdirSync(dirname(bk), { recursive: true })
           copyFileSync(dst, bk)
           result.conflicts.push(`conversations/${block.dst}/${relRepo}`)
-        }
-        // 会话日志：先问护栏（它可能要求用并集覆盖，或干脆拒绝写坏档）。
-        // 只对 .zstd 走护栏 —— 老版本的纯 .jsonl 日志不是 zstd 帧流，护栏会判「源无法解析」，
-        // 那种文件本来也不存在 lineage 分叉问题，整文件覆盖即可。
-        if (guard && /\.zstd$/i.test(rel) && existsSync(dst)) {
-          const verdict = decideViaGuardCli(guard, abs, dst)
-          if (verdict && verdict.action === 'keep_dst') {
-            if (verdict.ok === false) result.errors.push(`conversations/${block.dst}/${relRepo}: ${verdict.detail || '护栏拒绝写入'}`)
-            result.skipped += 1
-            continue
-          }
-          if (verdict && verdict.action === 'corrupt') {
-            result.errors.push(`conversations/${block.dst}/${relRepo}: ${verdict.detail || '会话日志 seq 不连续，拒绝写入'}`)
-            continue
-          }
-          if (verdict && verdict.action === 'merge' && verdict.mergedFile && existsSync(verdict.mergedFile)) {
-            copyFileSync(verdict.mergedFile, dst)
-            result.copied += 1
-            continue
-          }
         }
         copyFileSync(abs, dst)
         result.copied += 1
@@ -410,24 +487,8 @@ export function resolveGuardScript(candidates) {
 }
 
 /**
- * 问护栏「这个会话日志能不能覆盖、要不要并集」。
- *
- * 走 CLI（`node session-log-guard.mjs decide <src> <dst> <out.json>`）而不是 import：
- * PowerShell 侧就是这么调的，两平台行为一致；也不再受 require(ESM) 的版本差异影响
- * （Node 22.12 之前不能 require 一个 .mjs）。
+ * 保留历史调用名。Node 只用同目录模块，不执行来自拉取仓库的脚本。
  */
-export function decideViaGuardCli(script, srcFile, dstFile) {
-  const out = join(tmpdir(), `dsh-cfg-sync-guard-${process.pid}-${Date.now()}.json`)
-  try {
-    const r = spawnSync(process.execPath, [script, 'decide', srcFile, dstFile, out], { encoding: 'utf8', timeout: 60000 })
-    if (r.status !== 0 && r.status !== 1) {
-      return { action: 'corrupt', detail: `护栏退出码 ${r.status}：${String(r.stderr || '').trim().slice(0, 200)}` }
-    }
-    const verdict = JSON.parse(readFileSync(out, 'utf8'))
-    return verdict && typeof verdict === 'object' ? verdict : { action: 'take_src' }
-  } catch (e) {
-    return { action: 'corrupt', detail: `护栏执行失败：${(e && e.message) || e}` }
-  } finally {
-    try { rmSync(out, { force: true }) } catch { /* 清理失败无所谓 */ }
-  }
+export function decideViaGuardCli(_script, srcFile, dstFile) {
+  return decide(srcFile, dstFile)
 }

@@ -54,7 +54,7 @@ import {
 // 0.4.0：客户端身份（仓库里 machines/<id>.json）—— 跨端不分叉仓库，只登记「谁推的」
 import { listMachines } from './runtime/machines.mjs'
 // 0.4.0：宿主契约跨端读取（platforms / platformFamily 字段，旧契约缺失即视为兼容）
-import { checkContract, readContract } from './runtime/contract.mjs'
+import { checkContract, profileSnapshot } from './runtime/contract.mjs'
 // 0.4.0：WebDAV 通道（第二种同步方式，与 git 共用同一份仓库格式）
 import {
   downloadRepo, isSecureUrl, normalizeWebdav, sanitizeUserAgent, testConnection, uploadRepo, webdavActive,
@@ -1143,7 +1143,8 @@ async function inspect(config) {
   // 0.6.49：Electron 版本统一交给 platform.mjs（macOS 没有 <root>/version 文件，
   // 原来读出来永远是空串，面板那一格只剩 "app 0.2.2-rc.5 /"）
   const electronVersion = platformReadElectronVersion(appRoot) || readText(join(appRoot, 'version')).trim()
-  const contract = readJson(join(repo, 'profile', 'host-contract.json'))
+  const snapshot = repo ? profileSnapshot(repo, process.platform) : { contract: null }
+  const contract = snapshot.contract
   const contractVersion = typeof contract?.appVersion === 'string' ? contract.appVersion : ''
 
   const { bundles, deps } = readBundles(profileDir)
@@ -1261,8 +1262,8 @@ async function inspect(config) {
   }
   if (localVersion && contractVersion && !versionMatch) {
     advice.push(t(
-      `两端客户端版本不同：本机 ${localVersion}，仓库契约 ${contractVersion}。先升级较旧那台，或 pull 时加 -AllowVersionDrift`,
-      `The two clients differ: this machine ${localVersion}, repo contract ${contractVersion}. Upgrade the older one, or pass -AllowVersionDrift when pulling.`,
+      `两端客户端版本不同：本机 ${localVersion}，仓库契约 ${contractVersion}。拉取会保留本机启动配置（bundle / 补丁 / 模型 / 依赖），其余可移植内容继续同步`,
+      `The two clients differ: this machine ${localVersion}, repo contract ${contractVersion}. Pull keeps this machine's boot profile (bundles, patches, models, dependencies) and continues syncing portable content.`,
     ))
   }
   if (unresolved.length) {
@@ -1447,7 +1448,7 @@ async function inspect(config) {
     // 0.4.0：跨端信息。面板据此显示「本机平台 / 仓库契约来自哪个平台 / 已登记哪些机器」。
     // 这里刻意不显示本机绝对路径的明文（那是本机私有），只给平台族与版本。
     platform: (() => {
-      const contract = repo ? readContract(repo, process.platform) : null
+      const contract = repo ? profileSnapshot(repo, process.platform).contract : null
       const local = {
         os: OS,
         osLabel: platformLabel(),
@@ -1462,7 +1463,7 @@ async function inspect(config) {
       }
       const compat = contract
         ? checkContract(contract, { dshVersion: localVersion, os: OS })
-        : { level: 'ok', reason: 'no-contract', crossPlatform: false }
+        : checkContract(null, { dshVersion: localVersion, os: OS })
       return {
         local,
         contract: contract ? {
@@ -1509,36 +1510,28 @@ function originAllowed(req) {
   try { return new URL(String(origin)).host === host } catch { return false }
 }
 
-/**
- * 准入判定：先问宿主 Connection 的围栏，只有在宿主没提供 connection 服务时才退回本地围栏。
- *
- * 为什么必须问宿主：`webServer.register` 只是裸 HTTP 载体，官方文档写明「The carrier owns no
- * authentication or Origin policy」——路由鉴权是组合层的责任。宿主为此提供了
- * `ctx.connection.requestRejection(request)`（Host/Origin 围栏 + 浏览器会话鉴权，返回
- * 401/403/undefined）与 `ctx.connection.admit(request)`。不接它，等于只靠自己写的
- * `originAllowed`：缺 Origin 头的请求（curl、非浏览器进程、部分沙箱 iframe 的 `null`）
- * 会被当成可信来源放行，本机上任何能发 HTTP 的东西都能读配置、触发推送/还原。
- *
- * @returns {0|401|403} 0 表示放行
- */
-function admissionVerdict(ctx, req) {
-  try {
-    const conn = ctx && typeof ctx.get === 'function' ? ctx.get('connection', false) : null
-    if (conn && typeof conn.requestRejection === 'function') {
-      const verdict = conn.requestRejection({ headers: req.headers })
-      if (verdict === 401 || verdict === 403) return verdict
-      return 0
+/** 新载体在 handler 前认证并传入 Peer；旧载体只传 req/res，必须主动请求准入。 */
+function protectedRouteHandler(ctx, handler) {
+  return (req, res, admittedPeer) => {
+    let status = 0
+    if (!originAllowed(req)) status = 403
+    else {
+      let peer = admittedPeer
+      if (peer === undefined) {
+        try {
+          // 0.2.2-rc.5 的 WebServer 不识别路由的 auth 字段；Connection.admit 在两代均可用。
+          const connection = ctx.get?.('connection', false)
+          const admission = connection?.admit?.(req)
+          peer = admission?.peer
+          if (admission?.rejection === 401 || admission?.rejection === 403) status = admission.rejection
+          else if (!peer || admission?.rejection !== undefined) status = 503
+        } catch { status = 503 }
+      }
+      if (!status && (peer?.principal?.kind !== 'owner' || peer.signal?.aborted)) status = 403
     }
-  } catch { /* connection 在激活中/不可用：落到下面的本地围栏，不让请求变成 500 */ }
-  return originAllowed(req) ? 0 : 403
-}
-
-/** 给一条路由套上准入判定：拒绝时只回状态码与原因，不执行处理器。 */
-function admitWrap(ctx, handler) {
-  return (req, res) => {
-    const verdict = admissionVerdict(ctx, req)
-    if (verdict) {
-      sendJson(res, verdict, { ok: false, error: verdict === 401 ? 'unauthorized' : 'forbidden' })
+    if (status) {
+      const error = status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : 'authentication unavailable'
+      sendJson(res, status, { ok: false, error })
       return undefined
     }
     return handler(req, res)
@@ -7196,77 +7189,29 @@ export function apply(ctx, config) {
       // 每个请求按 accept-language 决定返回中文还是英文：AsyncLocalStorage 让 t() 在
       // 任何异步后续里都能读到本次请求的语言，不用把语言参数一层层往下传。
       const withLang = (handler) => (req, res) => langStore.run(pickLang(req), () => handler(req, res, config))
-      // 每条路由都过准入：先由宿主 Connection 判定（Host/Origin 围栏 + 浏览器会话鉴权），
-      // 宿主没提供 connection 时退回本地 originAllowed。少套一层就等于本机任何进程都能进来。
-      const guarded = (handler) => admitWrap(ctx, withLang(handler))
-      scoped.effect(() => scoped.webServer.register({
+      // 新旧载体均须提供已认证的 owner；缺少认证服务时不能仅凭 Origin 放行。
+      const registerProtectedRoute = (path, handler) => scoped.effect(() => scoped.webServer.register({
         kind: 'exact',
-        path: ROUTE_STATUS,
-        handler: guarded(handleStatus),
+        path,
+        auth: 'required',
+        handler: protectedRouteHandler(ctx, withLang(handler)),
       }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_PREPARE,
-        handler: guarded(handlePrepare),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_SETTINGS,
-        handler: guarded(handleSettings),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_AUTO,
-        handler: guarded(handleAuto),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_UPDATE,
-        handler: guarded(handleUpdate),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_SCOPE,
-        handler: guarded(handleScope),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_EXTRA_CONFIG,
-        handler: guarded(handleExtraConfig),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_CONFLICT,
-        handler: guarded(handleConflict),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_ROOTS,
-        handler: guarded(handleRoots),
-      }))
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_FEEDBACK,
-        handler: guarded(handleFeedback),
-      }))
-      // 0.3.76：会话投影缓存守卫（GET 只读扫描 / POST scan|sweep|clear|busy）
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_CACHE_GUARD,
-        handler: guarded(handleCacheGuard),
-      }))
-      // 0.3.76：工作区显示状态卡片
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_WORKSPACE_VIEW,
-        handler: guarded(handleWorkspaceView),
-      }))
-      // 0.4.0：WebDAV 通道（连通性测试 / 立即上传 / 立即下载 / 保存设置）
-      scoped.effect(() => scoped.webServer.register({
-        kind: 'exact',
-        path: ROUTE_WEBDAV,
-        handler: guarded(handleWebdav),
-      }))
+      registerProtectedRoute(ROUTE_STATUS, handleStatus)
+      registerProtectedRoute(ROUTE_PREPARE, handlePrepare)
+      registerProtectedRoute(ROUTE_SETTINGS, handleSettings)
+      registerProtectedRoute(ROUTE_AUTO, handleAuto)
+      registerProtectedRoute(ROUTE_UPDATE, handleUpdate)
+      registerProtectedRoute(ROUTE_SCOPE, handleScope)
+      registerProtectedRoute(ROUTE_EXTRA_CONFIG, handleExtraConfig)
+      registerProtectedRoute(ROUTE_CONFLICT, handleConflict)
+      registerProtectedRoute(ROUTE_ROOTS, handleRoots)
+      registerProtectedRoute(ROUTE_FEEDBACK, handleFeedback)
+      // 会话投影缓存守卫（GET 只读扫描 / POST scan|sweep|clear|busy）
+      registerProtectedRoute(ROUTE_CACHE_GUARD, handleCacheGuard)
+      // 工作区显示状态卡片
+      registerProtectedRoute(ROUTE_WORKSPACE_VIEW, handleWorkspaceView)
+      // WebDAV 通道（连通性测试 / 立即上传 / 立即下载 / 保存设置）
+      registerProtectedRoute(ROUTE_WEBDAV, handleWebdav)
     })
     // 开关打开才排一次启动检查（默认关 = 什么都不做）
     scheduleAutoStart(config)

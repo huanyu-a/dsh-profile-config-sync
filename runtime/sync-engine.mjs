@@ -28,7 +28,7 @@ import {
   defaultWorkspaceHome, findGit, hostNodeExe, isAppRoot, isDir, isFile, platformFamily,
   readAppVersion as platformAppVersion, readElectronVersion as platformElectronVersion,
 } from './platform.mjs'
-import { buildContract, checkContract, contractPath, contractText, readContract } from './contract.mjs'
+import { buildContract, checkContract, contractText, profileSnapshot } from './contract.mjs'
 import { listMachines, localMachineInfo, writeMachineInfo } from './machines.mjs'
 import {
   downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, deletePrefixes,
@@ -617,12 +617,6 @@ export function localDshHome() {
 }
 
 /** 探测本机环境（capture / status 都要用）。带进程内缓存。 */
-/** 契约判定要的 local 文档（与 probeLocal 同源，单独命名避免循环调用）。 */
-function createProbeLocal(opts) {
-  const l = probeLocal(opts)
-  return { appVersion: l.dshVersion, dshVersion: l.dshVersion, os: l.os }
-}
-
 export function probeLocal({ dshHome, appRoot, workspaceHome } = {}) {
   const home = dshHome || localDshHome()
   const ws = workspaceHome || defaultWorkspaceHome()
@@ -1177,16 +1171,11 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
     errors.push(`runner: ${e && e.message ? e.message : e}`)
   }
 
-  // 2) 契约：记下本机实测版本 + 平台
+  // 2) 契约随本平台的启动配置记录，不能把本机版本写成旧版本或另一个平台的版本。
   try {
-    if (local.dshVersion) {
-      const existing = readContract(repoRoot, PLATFORM_LANE)
-      const merged = buildContract({
-        dshVersion: existing ? existing.appVersion : local.dshVersion,
-        electronVersion: local.electronVersion,
-        os: local.os, osFamily: local.osFamily, arch: local.arch,
-      }, repoRoot)
-      const text = contractText(merged)
+    if (isFile(join(profileDir, 'package.json')) && isFile(join(repoRoot, fromRepoPath(lanePathOf('profile/package.json'))))) {
+      // 读不到版本也要写空值，不能让上一次的版本误为本次启动快照背书。
+      const text = contractText(buildContract(local))
       const laned = join(repoRoot, fromRepoPath(lanePathOf('profile/host-contract.json')))
       let before = ''
       try { before = readFileSync(laned, 'utf8') } catch { /* 没有就写 */ }
@@ -1195,15 +1184,7 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
         writeFileSync(laned, text, 'utf8')
         changed.push(lanePathOf('profile/host-contract.json'))
       }
-      // 根目录那份只补不改：老版本 PowerShell 引擎读的是它，别拿本平台的东西盖掉
-      const rootContract = contractPath(repoRoot)
-      if (!existsSync(rootContract)) {
-        try {
-          mkdirSync(dirname(rootContract), { recursive: true })
-          writeFileSync(rootContract, text, 'utf8')
-          changed.push('profile/host-contract.json（根目录首份）')
-        } catch { /* 写不进去不影响同步 */ }
-      }
+      // 根目录的启动配置/契约归 PowerShell 引擎，不再给别的平台写一份没有对应配置的契约。
     }
   } catch (e) {
     errors.push(`host-contract: ${e && e.message ? e.message : e}`)
@@ -1566,6 +1547,8 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
   const roots = readSyncRoots(local.dshHome, local)
   // 跨平台判定要在所有组之前算：settings 组里那份「整份工作区登记表」也要据此决定怎么处理。
   const foreign = foreignRepoEvidence(repoRoot, local)
+  const snapshot = profileSnapshot(repoRoot, PLATFORM_LANE)
+  const compatibility = checkContract(snapshot.contract, local)
   // 移植上下文：家目录 / 根占位符 / 本机工作区清单 / 用户映射表（config-sync-port.json）
   let portCtx = null
   if (foreign.foreign) {
@@ -1590,12 +1573,12 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
   const scope = readSyncScope(local.dshHome)
   const skippedByScope = []
 
-  const pull = (srcRel, dst) => {
+  const pull = (srcRel, dst, exactSource = '') => {
     // 机器相关的文件优先读本平台分区（profile/darwin/…），没有再回落到根目录那份老位置
-    const picked = pickRepoRel(repoRoot, srcRel)
+    const picked = exactSource ? { rel: srcRel } : pickRepoRel(repoRoot, srcRel)
     if (!picked) { skipped.push(`${srcRel}: 仓库里没有`); return }
     srcRel = picked.rel
-    const src = join(repoRoot, fromRepoPath(srcRel))
+    const src = exactSource || join(repoRoot, fromRepoPath(srcRel))
     if (!existsSync(src)) { skipped.push(`${srcRel}: 仓库里没有`); return }
     try {
       // dryRun 必须在**任何写盘之前**返回。旧写法先 copyWithExpand 再判 dryRun，
@@ -1658,7 +1641,7 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     for (const [id, w] of Object.entries(wsTable)) if (w && w.path) wsList.push({ id, title: w.title || basename(String(w.path)), path: w.path })
     const pctx = portCtx || portContext({ userHome: homedir(), roots })
 
-    // ① package.json：合并（本机优先）+ link 路径改写 + 不可用的丢弃
+    // ① package.json：只提供移植候选。即使版本号相同，也不能把另一平台的依赖直接装到本机。
     const livePkgPath = join(profileDir, 'package.json')
     let livePkg = null
     try { livePkg = JSON.parse(readFileSync(livePkgPath, 'utf8')) } catch { livePkg = null }
@@ -1669,15 +1652,12 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     for (const d of ported.dropped) skippedByScope.push(`profile/package.json 丢弃 ${d}`)
     if (ported.pkg) {
       const text = JSON.stringify(ported.pkg, null, 2) + '\n'
-      if (dryRun) written.push('profile/package.json（移植后）')
+      if (dryRun) skippedByScope.push('profile/package.json: 仅暂存移植方案，不覆盖本机')
       else {
         try {
-          backupBeforeWrite(join(repoRoot, 'profile', 'package.json'), livePkgPath, local.dshHome, errors)
-          writeFileSync(livePkgPath, text, 'utf8')
-          written.push('profile/package.json（移植后）')
-          conflicts.push('profiles/desktop/package.json（已按本机路径改写依赖）')
           mkdirSync(stage, { recursive: true })
           writeFileSync(join(stage, 'package.json'), text, 'utf8')
+          written.push('profile-from-cloud/package.json（仅供审阅）')
         } catch (e) {
           errors.push(`profile/package.json: ${(e && e.message) || e}`)
         }
@@ -1715,18 +1695,31 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         errors.push(`profile-from-cloud/${leaf}: ${(e && e.message) || e}`)
       }
     }
+  } else if (compatibility.preserveProfile) {
+    skippedByScope.push(`profile: 无法确认启动配置与本机宿主匹配（本机 ${local.dshVersion || '?'}，仓库 ${snapshot.contract?.appVersion || '?'}）；保留本机的 bundle、补丁、模型和依赖，继续其余同步`)
+    for (const leaf of ['package.json', 'cordis.patch.yml', 'cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml']) {
+      const src = join(snapshot.dir, leaf)
+      if (!isFile(src)) continue
+      const dest = join(local.dshHome, 'profile-from-cloud', 'raw', leaf)
+      if (!dryRun) {
+        try { mkdirSync(dirname(dest), { recursive: true }); copyFileSync(src, dest) }
+        catch (e) { errors.push(`profile-from-cloud/raw/${leaf}: ${e.message}`); continue }
+      }
+      written.push(`profile-from-cloud/raw/${leaf}（仅供审阅）`)
+    }
   } else {
-    pull('profile/package.json', join(profileDir, 'package.json'))
+    const pullProfile = (leaf) => pull(toRepoPath(relative(repoRoot, join(snapshot.dir, leaf))), join(profileDir, leaf), join(snapshot.dir, leaf))
+    pullProfile('package.json')
     // cordis.patch.yml：机器条目取本平台分区那份，模型条目取共享区那份（整份覆盖，不做并集）。
     // 早先整份 pull 平台分区 → Windows 的 7 个 provider / 48 个 model 永远到不了 Mac。
     {
       const patchDst = join(profileDir, 'cordis.patch.yml')
-      const machinePick = pickRepoRel(repoRoot, 'profile/cordis.patch.yml')
+      const machineSrc = join(snapshot.dir, 'cordis.patch.yml')
       const sharedPath = join(repoRoot, fromRepoPath(SHARED_PATCH_REL))
-      if (machinePick || existsSync(sharedPath)) {
+      if (isFile(machineSrc) || existsSync(sharedPath)) {
         try {
           let machineRaw = ''
-          if (machinePick) machineRaw = readFileSync(join(repoRoot, fromRepoPath(machinePick.rel)), 'utf8')
+          if (isFile(machineSrc)) machineRaw = readFileSync(machineSrc, 'utf8')
           else { try { machineRaw = readFileSync(patchDst, 'utf8') } catch { machineRaw = '' } }
           const parts = partitionPatch(expandTokenText(machineRaw, roots))
           let sharedRaw = ''
@@ -1750,8 +1743,8 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         }
       }
     }
-    pull('profile/cordis.yml', join(profileDir, 'cordis.yml'))
-    pull('profile/pnpm-workspace.yaml', join(profileDir, 'pnpm-workspace.yaml'))
+    pullProfile('cordis.yml')
+    pullProfile('pnpm-workspace.yaml')
   }
 
   // 本地源码插件：解到 <DshHome>/local-plugins-restore/<名字>/，再由用户决定 link 到 profile
@@ -2076,7 +2069,7 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
 function foreignRepoEvidence(repoRoot, local) {
   const reasons = []
   const mine = platformFamily()
-  const contract = repoRoot ? readContract(repoRoot, PLATFORM_LANE) : null
+  const { contract } = profileSnapshot(repoRoot, PLATFORM_LANE)
   if (contract && contract.platformFamily && String(contract.platformFamily).toLowerCase() !== String(mine).toLowerCase()) {
     reasons.push(`仓库契约记录的平台是 ${contract.platformFamily}，本机是 ${mine}`)
   }
@@ -2101,8 +2094,8 @@ function foreignRepoEvidence(repoRoot, local) {
 /**
  * 会话还原 + seq 护栏脚本定位。
  * 顺序：插件自带的 tools/ → 插件上一级的 tools/（仓库工作副本就是这种布局）→
- * 仓库里的 tools/ → 仓库根（老仓库把脚本平铺在根上）。找不到就退回整文件覆盖，
- * 并把这件事记进 notes —— 不静默降级。
+ * 仓库里的 tools/ → 仓库根（老仓库把脚本平铺在根上）。Node 引擎直接 import 同目录的护栏模块；
+ * 找不到脚本时由 conversations.mjs 的护栏逻辑保守处理，绝不整文件覆盖。
  */
 function applyConversationsWithGuard(opts) {
   const here = dirname(fileURLToPath(import.meta.url))
@@ -2118,7 +2111,7 @@ function applyConversationsWithGuard(opts) {
 
 export function status({ repoRoot, dshHome, appRoot, workspaceHome } = {}) {
   const local = probeLocal({ dshHome, appRoot, workspaceHome })
-  const contract = repoRoot ? readContract(repoRoot, PLATFORM_LANE) : null
+  const contract = repoRoot ? profileSnapshot(repoRoot, PLATFORM_LANE).contract : null
   const machines = repoRoot ? listMachines(repoRoot) : []
   const git = local.git
   const gitState = git && repoRoot ? readGitState(repoRoot, git) : null
@@ -2201,7 +2194,7 @@ function buildWarnings({ local, contract, repoRoot }) {
     out.push({
       level: 'warn',
       code: 'version-drift',
-      text: `客户端版本不一致：本机 ${local.dshVersion}，仓库契约 ${contract.appVersion}`,
+      text: `客户端版本不一致：本机 ${local.dshVersion}，仓库契约 ${contract.appVersion}；拉取会保留本机启动配置，继续同步可移植内容`,
     })
   }
   // 跨端：这不是错误，是提示。用户第一次在 macOS 上拉 Windows 推的配置会看到这句。
@@ -2660,23 +2653,14 @@ export async function runCli(argv) {
           }
         }
       }
-      // 宿主版本契约：与 Windows 版语义一致 —— 主版本不同直接拒绝，同主版本不同号只警告。
-      const contractDoc = readContract(repoRoot, PLATFORM_LANE)
-      const localDoc = createProbeLocal({ dshHome, appRoot, workspaceHome })
-      const verdict = checkContract(contractDoc, localDoc)
-      if (verdict.level === 'block' && !(a.AllowVersionDrift || a.allowVersionDrift)) {
-        console.error(`宿主版本不一致（${verdict.reason}）：未改动任何文件。先把两台升到同一版，或加 -AllowVersionDrift`)
-        return 1
-      }
-      if (verdict.level === 'warn') {
-        console.error(`[!] 宿主版本不一致（${verdict.reason}）：继续同步，但会剔除实验性 bundle`)
-      }
+      // 版本策略在 apply 内统一执行，保证 CLI、面板与直接调用不会出现三个不同结果。
       // -DryRun：只打印「会写哪些项」，一个字节都不落盘。Windows 版的还原脚本
       // 先跑一遍 -DryRun 再确认，POSIX 的还原脚本同样需要这一步（见 index.js buildSh）。
       const dryRun = a.DryRun === true || a.dryRun === true
       const r = apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName, dryRun })
       for (const wItem of r.written) console.log(`  > ${wItem}`)
       for (const s of r.skipped) console.log(`  - 跳过 ${s}`)
+      for (const s of r.skippedByScope.filter((s) => s.startsWith('profile:'))) console.log(`  [!] ${s}`)
       for (const e of r.errors) console.error(`  [!] ${e}`)
       if (r.backupDir) console.log(`  被覆盖的本机文件已留底：${r.backupDir}`)
       console.log(`apply 完成：写入 ${r.written.length} 项 / ${r.files} 个文件，跳过 ${r.skipped.length} 项`)

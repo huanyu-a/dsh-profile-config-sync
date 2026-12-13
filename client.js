@@ -646,7 +646,7 @@ window.__ModuleLoader__.load({
      * 跨端信息卡（只读）。
      *
      * 兼容性提示的口径与后端 checkContract 一致：
-     *   ok（含 cross-platform）/ warn（版本漂移，建议重启）/ block（主版本不同，别铺）。
+     *   ok（含 cross-platform）/ warn（版本漂移：保留本机启动配置，继续可移植内容）。
      * 这里**不**把「平台不同」画成错误 —— Windows 推、macOS 拉正是要支持的用法。
      */
     function PlatformCard(props) {
@@ -659,16 +659,22 @@ window.__ModuleLoader__.load({
       const tone = compat.level === 'block' ? 'var(--dsw-alias-state-error-primary)'
         : (compat.level === 'warn' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)')
       const compatText = (() => {
+        if (!contract) {
+          return M(
+            '仓库还没有可用契约（旧仓库）：保留本机启动配置，只同步可移植内容',
+            'No usable repo contract (legacy repo): this machine\'s boot profile is kept; only portable content syncs',
+          )
+        }
         if (compat.level === 'block') {
           return M(
-            `本机客户端 ${local.dshVersion || '?'} 与仓库契约 ${contract ? contract.appVersion : '?'} 主版本不同：直接铺会起不来`,
-            `Local client ${local.dshVersion || '?'} differs in major version from the repo contract ${contract ? contract.appVersion : '?'}: applying it will not start`,
+            `本机客户端 ${local.dshVersion || '?'} 与仓库契约 ${contract.appVersion || '?'} 不兼容：保留本机启动配置`,
+            `Local client ${local.dshVersion || '?'} is incompatible with the repo contract ${contract.appVersion || '?'}: this machine's boot profile is kept`,
           )
         }
         if (compat.level === 'warn') {
           return M(
-            `版本漂移（本机 ${local.dshVersion || '?'} ≠ 契约 ${contract ? contract.appVersion : '?'}）：可铺，但会剔除实验性 bundle`,
-            `Version drift (local ${local.dshVersion || '?'} ≠ contract ${contract ? contract.appVersion : '?'}): allowed, experimental bundles are dropped`,
+            `版本漂移（本机 ${local.dshVersion || '?'} ≠ 契约 ${contract.appVersion || '?'}）：保留本机启动配置，其余可移植内容继续同步`,
+            `Version drift (local ${local.dshVersion || '?'} ≠ contract ${contract.appVersion || '?'}): this machine's boot profile is kept; portable content still syncs`,
           )
         }
         if (compat.crossPlatform) {

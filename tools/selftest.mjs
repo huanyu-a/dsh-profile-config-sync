@@ -20,6 +20,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { apply } from '../index.js'
+import { readAppVersion } from '../runtime/platform.mjs'
 
 const IS_WIN = process.platform === 'win32'
 const argv = process.argv.slice(2)
@@ -52,6 +53,7 @@ const repoArg = argv.find((x) => !x.startsWith('--'))
   || (sandbox ? join(sandbox, 'repo') : (IS_WIN ? 'D:\\dsh-config' : join(process.env.HOME || '', 'dsh-config')))
 if (sandbox) mkdirSync(repoArg, { recursive: true })
 const routes = new Map()
+const routeDefs = new Map()
 
 // 自检会真的调用「保存云端仓库设置」，而保存另一个地址时会 git remote set-url —— 那是在改
 // 用户/夹具仓库的远端。先记下原值，最后原样还原（0.6.49：之前跑一次自检就把夹具仓库的
@@ -80,12 +82,24 @@ for (const action of ['pull', 'push', 'restore']) {
 const registered = await new Promise((resolve, reject) => {
   const timer = setTimeout(() => reject(new Error('apply() 没有注册任何路由（webServer 未被 inject？）')), 5000)
   const ctx = {
+    get: (name) => name === 'connection'
+      ? {
+        admit: (req) => ({
+          peer: {
+            principal: { kind: req.headers['x-test-principal'] === 'guest' ? 'guest' : 'owner' },
+            signal: { aborted: false },
+          },
+        }),
+      }
+      : undefined,
     inject: (names, cb) => {
       const scoped = {
         effect: (fn) => fn(),
+        get: ctx.get,
         webServer: {
           register: (route) => {
             routes.set(route.path, route.handler)
+            routeDefs.set(route.path, route)
             clearTimeout(timer)
             resolve(true)
             return () => { }
@@ -126,7 +140,7 @@ function fakeReq({ method = 'GET', headers = {}, body = '' } = {}) {
   return req
 }
 
-function call(path, init) {
+function call(path, init = {}) {
   const handler = routes.get(path)
   if (!handler) throw new Error(`路由未注册：${path}`)
   const res = fakeRes()
@@ -135,7 +149,7 @@ function call(path, init) {
     const done = () => resolve(res)
     const origEnd = res.end
     res.end = (chunk) => { origEnd(chunk); done() }
-    handler(req, res)
+    handler(req, res, init.peer)
   })
 }
 
@@ -147,6 +161,9 @@ function check(label, cond, detail = '') {
 
 console.log('== dsh-profile-config-sync 宿主半身自检 ==')
 check('apply() 注册了路由', routes.size === 13 && routes.has('/config-sync/update') && routes.has('/config-sync/scope') && routes.has('/config-sync/extra-config') && routes.has('/config-sync/conflict') && routes.has('/config-sync/roots') && routes.has('/config-sync/feedback') && routes.has('/config-sync/cache-guard') && routes.has('/config-sync/workspace-view') && routes.has('/config-sync/webdav'), `实际 ${routes.size} 条：${[...routes.keys()].join(', ')}`)
+check('13 条路由都显式声明 auth: required（不依赖宿主默认值）',
+  [...routeDefs.values()].every((r) => r.auth === 'required'),
+  [...routeDefs.entries()].filter(([, r]) => r.auth !== 'required').map(([p]) => p).join(', '))
 
 const status = await call('/config-sync/status', { headers: { host: 'localhost:3080' } })
 const body = JSON.parse(status.body || '{}')
@@ -348,6 +365,23 @@ const cross = await call('/config-sync/prepare', {
   body: JSON.stringify({ action: 'push' }),
 })
 check('跨站请求被拒（403）', cross.statusCode === 403, String(cross.statusCode))
+
+const guest = await call('/config-sync/status', {
+  headers: { host: 'localhost:3080', 'x-test-principal': 'guest' },
+})
+check('非 owner Peer 被拒（403）', guest.statusCode === 403 && /forbidden/.test(guest.body), `${guest.statusCode} ${guest.body.slice(0, 80)}`)
+
+const newCarrier = await call('/config-sync/status', {
+  headers: { host: 'localhost:3080' },
+  peer: { principal: { kind: 'owner' }, signal: { aborted: false } },
+})
+check('新载体直接传入 owner Peer 时放行', newCarrier.statusCode === 200, String(newCarrier.statusCode))
+
+const newGuest = await call('/config-sync/status', {
+  headers: { host: 'localhost:3080' },
+  peer: { principal: { kind: 'guest' }, signal: { aborted: false } },
+})
+check('新载体传入非 owner Peer 时拒绝（403）', newGuest.statusCode === 403, String(newGuest.statusCode))
 
 const bad = await call('/config-sync/prepare', {
   method: 'POST',
@@ -1855,7 +1889,19 @@ console.log('== 跨机路径占位符与问题反馈 ==')
       const mod7 = await import(pathToFileURL(join(selfDir, '..', 'index.js')).href)
       const cfg7 = { profileName: 'desktop', dshHome: loopHome, repoPath: join(loopHome, 'repo') }
       const routes7 = new Map()
-      await mod7.apply({ inject: (n, cb) => cb({ effect: (f) => f(), webServer: { register: (r) => { routes7.set(r.path, r.handler); return () => {} } }, logger: { warn() {}, info() {} } }) }, cfg7)
+      await mod7.apply({
+        get: (name) => name === 'connection'
+          ? { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: { aborted: false } } }) }
+          : undefined,
+        inject: (n, cb) => cb({
+          effect: (f) => f(),
+          get: (name) => name === 'connection'
+            ? { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: { aborted: false } } }) }
+            : undefined,
+          webServer: { register: (r) => { routes7.set(r.path, r.handler); return () => {} } },
+          logger: { warn() {}, info() {} },
+        }),
+      }, cfg7)
       const nap = (ms) => new Promise((r) => setTimeout(r, ms))
       await nap(600)
       const runningWhenOn = mod7.autoLoopRunning() === true
@@ -3031,10 +3077,12 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     mkdirSync(join(homeA, 'storages'), { recursive: true })
     writeFileSync(join(homeA, 'storages', 'workspace.json'), JSON.stringify({ tables: { workspaces: { 'ws-1': { path: wsA } } } }))
     mkdirSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1'), { recursive: true })
-    writeFileSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1', 'session.v4.jsonl'), '{"seq":1}\n{"seq":2}\n')
+    writeFileSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1', 'session.v4.jsonl'),
+      `{"type":"session","id":"s1","version":4,"cwd":"${wsA}"}\n{"type":"message","seq":0}\n{"type":"message","seq":1}\n`)
     writeFileSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1', 'session.lock'), '12345')
     mkdirSync(join(homeA, 'sessions', '--Users-alpha-Documents-default-workspace--', 's2'), { recursive: true })
-    writeFileSync(join(homeA, 'sessions', '--Users-alpha-Documents-default-workspace--', 's2', 'session.v4.jsonl'), '{"seq":1}\n')
+    writeFileSync(join(homeA, 'sessions', '--Users-alpha-Documents-default-workspace--', 's2', 'session.v4.jsonl'),
+      '{"type":"session","id":"s2","version":4,"cwd":"/Users/alpha/Documents/default-workspace"}\n{"type":"message","seq":0}\n')
     mkdirSync(join(homeA, 'attachments', 's1'), { recursive: true })
     writeFileSync(join(homeA, 'attachments', 's1', 'shot.png'), 'png\n')
     const cap = conv.captureConversations({ repoRoot: repoC, dshHome: homeA })
@@ -3069,10 +3117,13 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
         verdict && verdict.action === 'keep_dst' && verdict.ok === false,
         String(verdict && verdict.detail).slice(0, 80))
     }
-    check('会话铺回：内容字节一致 + 附件一起回来',
-      readFileSync(join(homeB, 'sessions', conv.sessionDirName(wsB), 's1', 'session.v4.jsonl'), 'utf8')
-        === readFileSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1', 'session.v4.jsonl'), 'utf8')
-      && existsSync(join(homeB, 'attachments', 's1', 'shot.png')))
+    check('会话铺回：事件字节一致、头部 cwd 改写为本机 + 附件一起回来',
+      (() => {
+        const got = readFileSync(join(homeB, 'sessions', conv.sessionDirName(wsB), 's1', 'session.v4.jsonl'), 'utf8').split('\n')
+        const orig = readFileSync(join(homeA, 'sessions', conv.sessionDirName(wsA), 's1', 'session.v4.jsonl'), 'utf8').split('\n')
+        return JSON.parse(got[0]).cwd === wsB && got.slice(1).join('\n') === orig.slice(1).join('\n')
+          && existsSync(join(homeB, 'attachments', 's1', 'shot.png'))
+      })())
   }
 
   // ── 插件数据 / 额外路径（0.6.49 起 Node 引擎也做；规则在 runtime/extra-rules.mjs，面板与引擎共用）──
@@ -3150,6 +3201,49 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     check('契约按平台读：本平台分区优先（根目录那份不完整也不会误判成「没有契约」）',
       laned && laned.appVersion === '1.0.0' && Array.isArray(laned.platforms)
       && rootOnly === null)
+    const noContract = cm.checkContract(null, { dshVersion: '0.3.0-rc.1', os: process.platform })
+    check('没有可用契约时同样保留本机启动配置（不猜旧清单兼容）',
+      noContract.preserveProfile === true && noContract.level === 'warn' && noContract.reason === 'no-contract',
+      JSON.stringify(noContract))
+  }
+
+  // ── 跨版本启动配置：记录实际产出者版本；版本不同只保护本机 profile，不阻断其余同步 ──
+  {
+    const vStage = mkdtempSync(join(tmpdir(), 'cfg-sync-version-'))
+    const vRepo = join(vStage, 'repo'), vHome = join(vStage, 'home')
+    const vApp = join(vStage, process.platform === 'darwin' ? 'Fake.app' : 'app')
+    const vRes = process.platform === 'darwin' ? join(vApp, 'Contents', 'Resources') : join(vApp, 'resources')
+    mkdirSync(join(vRes, 'app'), { recursive: true })
+    writeFileSync(join(vRes, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.1' }))
+    mkdirSync(join(vHome, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(vHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ dependencies: { 'keep-me': '1.0.0' } }))
+    mkdirSync(join(vRepo, 'profile', process.platform), { recursive: true })
+    writeFileSync(join(vRepo, 'profile', process.platform, 'package.json'), JSON.stringify({ dependencies: { 'cloud-only': '2.0.0' } }))
+    writeFileSync(join(vRepo, 'profile', process.platform, 'host-contract.json'), JSON.stringify({ appVersion: '0.2.2-rc.5', electronVersion: '40.0.0', platforms: [process.platform] }))
+    const cm = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'contract.mjs')).href)
+    const snap = cm.profileSnapshot(vRepo, process.platform)
+    const verdict = cm.checkContract(snap.contract, { dshVersion: '0.3.0-rc.1', os: process.platform })
+    check('契约记录实际产出者版本（降级/预发布原样保留，不取仓库最大版本）',
+      cm.buildContract({ dshVersion: '0.2.2-rc.5', electronVersion: '40.0.0', os: 'win32' }).appVersion === '0.2.2-rc.5'
+      && verdict.preserveProfile === true && verdict.level !== 'block', JSON.stringify(verdict))
+    check('契约和启动配置必须来自同一平台分区',
+      snap.dir === join(vRepo, 'profile', process.platform) && snap.contract && snap.contract.appVersion === '0.2.2-rc.5')
+    const vEng = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'sync-engine.mjs')).href)
+    const vApply = vEng.apply({ repoRoot: vRepo, dshHome: vHome, appRoot: vApp, profileName: 'desktop' })
+    check('版本不同：本机 package.json 不被覆盖，云端启动配置只暂存',
+      vApply.ok === true
+      && readFileSync(join(vHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('keep-me')
+      && !readFileSync(join(vHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('cloud-only')
+      && existsSync(join(vHome, 'profile-from-cloud', 'raw', 'package.json'))
+      && vApply.skippedByScope.some((x) => x.startsWith('profile:') && x.includes('无法确认')),
+      JSON.stringify({ ok: vApply.ok, errors: vApply.errors, skipped: vApply.skippedByScope }))
+    // 同版本：仍按原来的合并语义应用云端启动配置
+    writeFileSync(join(vRepo, 'profile', process.platform, 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.1', electronVersion: '40.0.0', platforms: [process.platform] }))
+    const vApply2 = vEng.apply({ repoRoot: vRepo, dshHome: vHome, appRoot: vApp, profileName: 'desktop' })
+    check('版本一致：启动配置照常应用（不能把正常同步也挡掉）',
+      vApply2.ok === true
+      && readFileSync(join(vHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('cloud-only'),
+      JSON.stringify({ ok: vApply2.ok, errors: vApply2.errors }))
   }
 
   // ── 共享目录按云端镜像：A 机删掉的技能，B 机拉一次就该消失（删前留底）──
@@ -3308,6 +3402,12 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       mkdirSync(join(r, 'prompt'), { recursive: true })
       writeFileSync(join(r, 'profile', 'package.json'), pkgText)
       writeFileSync(join(r, 'profile', 'cordis.patch.yml'), patchText)
+      const hostVer = readAppVersion('/Applications/DeepSeek Harness.app')
+      if (hostVer) {
+        writeFileSync(join(r, 'profile', 'host-contract.json'), JSON.stringify({
+          appVersion: hostVer, electronVersion: '0.0.0', platforms: [process.platform],
+        }))
+      }
       writeFileSync(join(r, 'prompt', 'AGENTS.md'), '# 云端全局提示\n')
       return r
     }
@@ -3327,14 +3427,13 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('本机全局提示')
       && existsSync(join(winHome, 'prompt-from-cloud', 'AGENTS.md'))
       && r1.skippedByScope.some((x) => x.startsWith('prompt/AGENTS.md:') && x.includes('移植版只暂存')))
-    check('覆盖前留底：apply 改动前的本机 package.json 被存进 backups/apply-*/',
+    check('跨平台不覆盖：本机 package.json 保持原样（只暂存移植方案，无需备份）',
       (() => {
         const bk = join(winHome, 'backups')
-        if (!existsSync(bk)) return false
-        const dirs = readdirSync(bk).filter((d) => d.startsWith('apply-'))
-        if (!dirs.length) return false
-        const saved = join(bk, dirs[0], 'profiles', 'desktop', 'package.json')
-        return existsSync(saved) && readFileSync(saved, 'utf8').includes('keep-me')
+        const dirs = existsSync(bk) ? readdirSync(bk).filter((d) => d.startsWith('apply-')) : []
+        const saved = dirs.length ? join(bk, dirs[0], 'profiles', 'desktop', 'package.json') : ''
+        return readFileSync(join(winHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('keep-me')
+          && (!saved || !existsSync(saved) || readFileSync(saved, 'utf8').includes('keep-me'))
       })())
     check('跨平台护栏：云端整份工作区登记表不会把盘符路径带进来（翻不出来的不登记）',
       !existsSync(join(winHome, 'storages', 'workspace.json'))
@@ -3356,6 +3455,15 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       && readFileSync(join(posixHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('/Users/me/local/x')
       && readFileSync(join(posixHome, 'AGENTS.md'), 'utf8').includes('云端全局提示')
       && !existsSync(join(posixHome, 'profile-from-cloud')))
+    check('覆盖前留底：同平台覆盖本机 package.json 前先备份原文件',
+      (() => {
+        const bk = join(posixHome, 'backups')
+        if (!existsSync(bk)) return false
+        const dirs = readdirSync(bk).filter((d) => d.startsWith('apply-'))
+        if (!dirs.length) return false
+        const saved = join(bk, dirs[0], 'profiles', 'desktop', 'package.json')
+        return existsSync(saved) && readFileSync(saved, 'utf8').includes('keep-me')
+      })())
   }
 
   // ── 工作区登记表（workspace 组，0.6.49 起 registry-only：只登记表，不搬文件树）──
@@ -3572,7 +3680,27 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     check('引擎抓取 profile 文件含 cordis.yml / pnpm-workspace.yaml（写进平台分区）',
       engText.includes("copy(join(profileDir, 'cordis.yml'), lanePathOf('profile/cordis.yml'))")
       && engText.includes("copy(join(profileDir, 'pnpm-workspace.yaml'), lanePathOf('profile/pnpm-workspace.yaml'))")
-      && engText.includes("pull('profile/cordis.yml', join(profileDir, 'cordis.yml'))"))
+      && engText.includes("pullProfile('cordis.yml')")
+      && engText.includes("pullProfile('pnpm-workspace.yaml')"))
+    const psApply = readFileSync(join(repoRootOfTools, 'runtime', 'apply.ps1'), 'utf8')
+    const psCapture = readFileSync(join(repoRootOfTools, 'runtime', 'capture.ps1'), 'utf8')
+    const psCommon = readFileSync(join(repoRootOfTools, 'runtime', 'dsh-sync-common.ps1'), 'utf8')
+    check('PowerShell 与 Node 同策略：版本漂移保留本机启动配置、契约记录实际产出版本',
+      psApply.includes('$PreserveProfile = $true')
+      && psApply.includes("profile-from-cloud\\raw")
+      && /仓库契约是老格式[^\n]*保留本机启动配置/.test(psApply)
+      && /仓库缺少 profile\\host-contract\.json[^\n]*保留本机启动配置/.test(psApply)
+      && !psApply.includes('两端客户端不是同一版，未改动任何文件')
+      && psCapture.includes('$norm = $contractText') && !psCapture.includes('Test-ContractStale $existingDoc'))
+    check('PowerShell 会话护栏不可用时跳过日志且不整文件覆盖',
+      psCommon.includes('跳过会话日志同步，不整文件覆盖')
+      && !psCapture.includes('退回整文件覆盖')
+      && !psApply.includes('退回整文件覆盖')
+      && psCapture.includes('Test-SessionDatabaseFile')
+      && psApply.includes('Test-SessionDatabaseFile')
+      && psCapture.includes('backups\\session-sync-capture')
+      && !psCapture.includes("Join-Path $convDir '_session-log-guard-backup'")
+      && psCommon.includes("'profile-from-cloud', 'prompt-from-cloud', 'local-plugins-restore'"))
   }
 
   // 同步范围卡必须按平台说实话：非 Windows 只同步四组，其余八组要在 GET /scope 里
@@ -3703,4 +3831,3 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
 
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)
-

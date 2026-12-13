@@ -418,6 +418,13 @@ function Sync-ConversationCapture {
       }
     }
   }
+  # 明确取消勾选的工作区：仓库里用稳定目录名，删除时要同时认本机编码名和映射后的名字。
+  $excludedRepoDirs = @{}
+  foreach ($k in @($skipSessDirs.Keys)) {
+    $excludedRepoDirs[[string]$k] = $true
+    if ($dirRemap.ContainsKey($k)) { $excludedRepoDirs[[string]$dirRemap[$k]] = $true }
+    elseif ($wsEncToId.ContainsKey($k)) { $excludedRepoDirs[(Get-RepoSessionDirName 'ws' ([string]$wsEncToId[$k]) $k)] = $true }
+  }
   # 已登记工作区的 cwd 归一：本机绝对路径 → {{APP_ROOT}}/xxx 这类占位符，apply 时再展开成本机路径。
   # 不归一的话，仓库里这条 cwd 永远是「最后推上来的那台机器」的路径，两台机器互推时每次都改这批文件。
   $imRepoDirName = Get-RepoSessionDirName 'im' '' ''
@@ -472,6 +479,8 @@ function Sync-ConversationCapture {
         $sidPart = [IO.Path]::GetFileNameWithoutExtension($parts[0])
         if ($skipSessionIds.ContainsKey($sidPart)) { continue }
       }
+      # 附件块里的 .db 可能是用户真实附件；会话/缓存/策略块里的 SQLite 是运行态，跨机必跳过。
+      if ($b.Dst -ne 'attachments' -and (Test-SessionDatabaseFile ($parts -join '/'))) { continue }
       if ($b.Remap -and $dirRemap.ContainsKey($parts[0])) { $parts[0] = $dirRemap[$parts[0]] }
       $rel = ($parts -join '\')
       $srcRels[$rel] = $f
@@ -512,16 +521,14 @@ function Sync-ConversationCapture {
       $dstRels[$rel] = [IO.FileInfo]::new($d)
     }
     if ($guardJobs.Count -gt 0) {
-      $g = Invoke-SessionLogGuard -Jobs $guardJobs.ToArray() -AppRoot $AppRoot -ScriptRoot $PSScriptRoot -RepoRoot $RepoRoot -BackupDir (Join-Path $convDir '_session-log-guard-backup')
+      # 备份只落本机 DSH_HOME，绝不写进仓库（否则会被下一次 push 传上云端）。
+      $guardBackup = Join-Path $DshHome 'backups\session-sync-capture\session-log-guard'
+      $g = Invoke-SessionLogGuard -Jobs $guardJobs.ToArray() -AppRoot $AppRoot -ScriptRoot $PSScriptRoot -RepoRoot $RepoRoot -BackupDir $guardBackup
       Write-SessionLogGuardReport $g $DshHome '抓取'
       if ($g.Skipped) {
-        # 护栏用不了（没 Node/脚本缺失）：退回整文件覆盖，至少保持原来的行为
-        foreach ($j in $guardJobs) {
-          Copy-Item -LiteralPath $j.Src -Destination $j.WriteTo -Force
-          $rr = Get-RelPath $dstRoot ([string]$j.WriteTo)
-          if ($rr) { $changed.Add(('conversations/{0}/{1}' -f $b.Dst, $rr.Replace($BS,'/'))) | Out-Null }
-          $nAdd++
-        }
+        # 护栏用不了（没 Node/脚本缺失）：会话日志保持仓库现状，绝不整文件覆盖。
+        Warn ('会话日志本次未抓取：{0}' -f $g.Reason)
+        Add-SyncNotice -Kind 'failed' -Path 'sessions' -Reason ('会话日志护栏不可用，本次未抓取：' + [string]$g.Reason)
       } else {
         foreach ($r in @($g.Results)) {
           if ($r -and $r.wrote) {
@@ -535,6 +542,12 @@ function Sync-ConversationCapture {
     # 镜像删除：本机已删的会话文件，仓库里也删
     foreach ($rel in @($dstRels.Keys)) {
       if (-not $srcRels.ContainsKey($rel)) {
+        # 会话日志不做镜像删除：另一台机器的日志本来就可能不在本机，
+        # 只有用户明确取消勾选的工作区才允许从仓库移除。
+        if (Test-SessionLogFile $rel) {
+          $rp = @($rel -split '\\')
+          if ($rp.Count -lt 2 -or -not $excludedRepoDirs.ContainsKey($rp[0])) { continue }
+        }
         Remove-Item -LiteralPath $dstRels[$rel].FullName -Force
         $changed.Add(('conversations/{0}/{1}（删除）' -f $b.Dst, $rel.Replace($BS,'/'))) | Out-Null
         $nDel++
@@ -847,41 +860,26 @@ foreach ($f in @('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml')) {
   }
 }
 
-# 1.5) 宿主版本契约：记下本机实测的 app 版本，另一台 apply 时据此比对，版本不一致就不铺实验性 bundle
+# 1.5) 宿主版本契约：记录「这次写进仓库的启动配置由哪个宿主版本产出」。
 # 只写 appVersion + electronVersion，不写机器名/日期（那两样会让每次 capture 都产生假 diff）。
-# 已存在且版本不同 → 只告警不改写，避免「较旧的那台 capture 一次就把契约拉低」。
+# 必须原样写实际版本（包括降级/预发布）：如果沿用仓库里更高的版本，另一台机器会拿旧配置
+# 误当成新版本产出，跨版本时反而不会保护它自己的启动配置。
 $hostAppVersion = Get-HostAppVersion $AppRoot
 $contractPath = Join-Path $RepoRoot 'profile\host-contract.json'
-if (-not $hostAppVersion) {
+if (-not (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json'))) {
+  Say "  -  本机没有 profile\package.json：不写 host-contract.json"
+} elseif (-not $hostAppVersion) {
   Warn "读不到 app 版本（$AppRoot\resources\app\package.json），跳过 host-contract.json"
 } else {
   $contractText = ("{`n  `"appVersion`": `"$hostAppVersion`",`n  `"electronVersion`": `"$(Get-HostElectronVersion $AppRoot)`"`n}`n")
-  $existingDoc = $null
-  if (Test-Path -LiteralPath $contractPath) {
-    try { $existingDoc = Get-Content -LiteralPath $contractPath -Raw -Encoding utf8 | ConvertFrom-Json } catch { $existingDoc = $null }
-  }
-  $existing = if ($existingDoc) { [string]$existingDoc.appVersion } else { $null }
-  # 老规矩是「已存在且不同 → 保持不变」，本意是防止较旧那台把契约拉低；
-  # 但它同时让错误值永远卡住：上游手写的契约把 Electron 版本塞进 appVersion（实测 44.7.0），
-  # 于是每次 capture 都只告警不改写，另一台 apply 永远判「两端不是同一版」而拒绝同步。
-  # 现在交给 Test-ContractStale 判：老格式/更旧的契约重写，更新的契约保留。
-  # 版本相同也走「按现状写一遍」的分支（相同内容不会产生 diff，只是把形状补齐成现代格式）。
-  $stale = Test-ContractStale $existingDoc $hostAppVersion
-  if ($stale -or ($existing -eq $hostAppVersion)) {
-    if ($stale -and $existing -and ($existing -ne $hostAppVersion)) {
-      Warn "仓库契约 app = $existing，本机 app = $hostAppVersion：按本机版本重写契约（旧值不可信或更旧）"
-    }
-    $norm = $contractText -replace "`r`n", "`n"
-    $now = if (Test-Path -LiteralPath $contractPath) { ([IO.File]::ReadAllText($contractPath) -replace "`r`n", "`n") } else { '' }
-    if ($now -ceq $norm) {
-      Say "  =  profile\host-contract.json（无变化）"
-    } else {
-      [IO.File]::WriteAllText($contractPath, $norm, (New-Object Text.UTF8Encoding($false, $false)))
-      $changed.Add('profile\host-contract.json') | Out-Null
-      Ok "写入 profile\host-contract.json（app = $hostAppVersion）"
-    }
+  $norm = $contractText -replace "`r`n", "`n"
+  $now = if (Test-Path -LiteralPath $contractPath) { ([IO.File]::ReadAllText($contractPath) -replace "`r`n", "`n") } else { '' }
+  if ($now -ceq $norm) {
+    Say "  =  profile\host-contract.json（无变化）"
   } else {
-    Warn "仓库契约 app = $existing，本机 app = $hostAppVersion（契约更新，保持不变；对齐后再 capture）"
+    [IO.File]::WriteAllText($contractPath, $norm, (New-Object Text.UTF8Encoding($false, $false)))
+    $changed.Add('profile\host-contract.json') | Out-Null
+    Ok "写入 profile\host-contract.json（app = $hostAppVersion）"
   }
 }
 

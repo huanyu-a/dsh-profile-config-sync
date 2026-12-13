@@ -600,6 +600,7 @@ function Sync-ConversationApply {
       if (-not (Test-Path -LiteralPath $d)) { $need = $true }
       elseif ((Get-FileHashFast $f.FullName) -ne (Get-FileHashFast $d)) { $need = $true }
       if ($need) {
+          if ($b.Repo -ne 'attachments' -and (Test-SessionDatabaseFile $dstRel)) { continue }
         if (Test-SessionLogFile $dstRel) {
           $guardJobs.Add([ordered]@{ Src = $f.FullName; Dst = $d; WriteTo = $d }) | Out-Null
           continue
@@ -621,18 +622,9 @@ function Sync-ConversationApply {
     $g = Invoke-SessionLogGuard -Jobs $guardJobs.ToArray() -AppRoot $AppRoot -ScriptRoot $PSScriptRoot -RepoRoot $RepoRoot -BackupDir $guardBackupDir
     Write-SessionLogGuardReport $g $DshHome '还原'
     if ($g.Skipped) {
-      # 护栏用不了（没 Node/脚本缺失）：退回整文件覆盖，至少保持原来的行为，但要先备份
-      foreach ($j in $guardJobs) {
-        if (Test-Path -LiteralPath $j.WriteTo) {
-          $bd = Join-Path $guardBackupDir ([IO.Path]::GetFileName($j.WriteTo))
-          $bdd = Split-Path -Parent $bd
-          if (-not (Test-Path -LiteralPath $bdd)) { New-Item -ItemType Directory -Path $bdd -Force | Out-Null }
-          Copy-Item -LiteralPath $j.WriteTo -Destination $bd -Force
-          $nBk++
-        }
-        Copy-Item -LiteralPath $j.Src -Destination $j.WriteTo -Force
-        $nAdd++
-      }
+      # 护栏用不了（没 Node/脚本缺失）：保留本机会话日志，不整文件覆盖。
+      Warn ('会话日志本次未还原：{0}' -f $g.Reason)
+      Add-SyncNotice -Kind 'failed' -Path 'sessions' -Reason ('会话日志护栏不可用，本次未还原：' + [string]$g.Reason)
     } else {
       foreach ($r in @($g.Results)) {
         if ($r -and $r.wrote) { $nAdd++ }
@@ -747,14 +739,11 @@ if (-not (Test-Path -LiteralPath $ProfileDir)) {
 # 0.3.30 起扩到各插件自己的配置；文件里存的是占位符，落到本机前统一展开
 $settingsMap = Get-SyncSettingsMap $DshHome $ProfileName
 
-# ---------- 0.5 宿主版本契约（一切动作之前先校验） ----------
-# 为什么要在最前面校验：
-#   仓库的 bundle 清单里有 @deepseek-ai/dsh-experimental-* 这类「宿主自带、按版本强绑定」的项
-#   （例如 cot-translation 需要主进程同版本的 typert 服务）。它们不经过 pnpm、不在 dependencies 里，
-#   目标机的客户端构建只要不同，启动期就会在 entry loading 阶段抛错，整个应用起不来。
-#   旧脚本对此毫无校验：清单整表覆盖、自检只数数量，故障要等双击图标才暴露。
-#   现在的规则：版本对不上 → 直接拒绝（可显式 -AllowVersionDrift 放行，但实验性 bundle 一律剔除），
-#   拒绝发生在备份、还原、写文件之前。
+# ---------- 0.5 宿主版本契约（一切动作之前先判定） ----------
+# 契约记录的是「仓库里的启动配置由哪个宿主版本写出」，不是插件安装的版本上限。
+# 版本不同说明我们不能证明那份 bundle 清单、补丁和 lockfile 对当前宿主安全；
+# 这时保留本机启动配置（bundle/补丁/模型/依赖），继续同步 skills、提示、预设等可移植内容。
+# 绝不按包名删几个实验性 bundle 就当作兼容 —— 旧补丁、pnpm lock 和宿主内置服务仍可能不匹配。
 $contractPath = Join-Path $RepoRoot 'profile\host-contract.json'
 $hostAppVersion = Get-HostAppVersion $AppRoot
 $contractVersion = $null
@@ -776,20 +765,24 @@ if (Test-Path -LiteralPath $contractPath) {
   } catch { $contractState = 'legacy' }
 }
 $versionDrift = $false
+$PreserveProfile = $false
 if (-not $hostAppVersion) {
-  Warn "读不到客户端 app 版本（$AppRoot\resources\app\package.json 与 resources\app.asar 都没读到）——无法做版本校验"
+  Warn "读不到客户端 app 版本（$AppRoot\resources\app\package.json 与 resources\app.asar 都没读到）——保留本机启动配置"
+  $PreserveProfile = $true
 } elseif ($contractState -eq 'legacy') {
-  Warn "仓库契约是老格式（缺 electronVersion / platforms），忽略它做版本校验；下次推送会按新格式重写"
+  Warn "仓库契约是老格式（缺 electronVersion / platforms）：无法确认启动配置兼容，保留本机启动配置，只同步可移植内容；下次推送会按新格式重写"
+  $PreserveProfile = $true
 } elseif (-not $contractVersion) {
-  Warn "仓库缺少 profile\host-contract.json（或里面没有 appVersion）——跳过版本校验"
+  Warn "仓库缺少 profile\host-contract.json（或里面没有 appVersion）：无法确认启动配置兼容，保留本机启动配置，只同步可移植内容"
+  $PreserveProfile = $true
 } elseif ($hostAppVersion -ne $contractVersion) {
   $versionDrift = $true
+  $PreserveProfile = $true
   Warn "宿主版本不一致：本机 app = $hostAppVersion，仓库契约 = $contractVersion"
-  if (-not $AllowVersionDrift) {
-    Die ("两端客户端不是同一版，未改动任何文件。请先把两台升到同一版；" +
-         "或加 -AllowVersionDrift 只同步配置/技能/资料（会剔除全部实验性 bundle，避免启动期崩溃）。")
+  Warn "将保留本机的 bundle 清单、补丁、模型与依赖；skills / 提示 / 预设等仍按勾选同步"
+  if ($AllowVersionDrift) {
+    Warn "-AllowVersionDrift 已失效：不再允许跨版本覆盖启动配置（无法保证旧补丁/依赖可被新宿主加载）"
   }
-  Warn "已加 -AllowVersionDrift：继续同步，但剔除实验性 bundle"
 } else {
   Ok "宿主版本一致（app = $hostAppVersion）"
 }
@@ -854,6 +847,19 @@ if (-not $SkipWorkspace) {
 # ---------- 2. 铺 profile 配置（把 {{APP_ROOT}} 展开成本机客户端路径） ----------
 $appRootFwd = ($AppRoot -replace '\\', '/').TrimEnd('/')
 if (Test-SyncGroupEnabled $Scope 'profile') {
+if ($PreserveProfile) {
+  # 只把仓库里的启动配置留一份到本机供人工比对，绝不覆盖本机正在用的那份。
+  $stage = Join-Path $DshHome 'profile-from-cloud\raw'
+  $rawCount = 0
+  foreach ($f in @('package.json', 'cordis.patch.yml', 'cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
+    $src = Join-Path $RepoRoot "profile\$f"
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    New-Item -ItemType Directory -Path $stage -Force | Out-Null
+    Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) -Force
+    $rawCount++
+  }
+  Warn ("已保留本机启动配置（bundle / cordis 补丁 / 模型 / 依赖原地不动）；仓库中 {0} 个原始文件暂存到 {1}" -f $rawCount, $stage)
+} else {
 # cordis.patch.yml：机器条目取仓库那份，模型条目取共享区 profile\models.yml（整份覆盖，不做并集）。
 # 与 Node 侧 apply 同语义。共享区缺失时保留本机模型条目，别把本机模型清空。
 $patchRepo = Join-Path $RepoRoot 'profile\cordis.patch.yml'
@@ -971,6 +977,7 @@ foreach ($dirName in $localPluginMap.Keys) {
   $pkgRaw = Expand-TokenText $pkgRaw (Get-SyncRoots $DshHome $AppRoot $WorkspaceHome)
 Write-TextPreserveBom (Join-Path $ProfileDir 'package.json') $pkgRaw
 Ok "已写入 package.json（link 路径指向 $appRootFwd）"
+}
 } else { Warn '跳过（未勾选同步）：profile 配置（package.json / lock / cordis 保持本机现状）' }
 
 # ---------- 4. 铺全局提示 ----------

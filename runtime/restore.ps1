@@ -569,7 +569,7 @@ if (Test-Path -LiteralPath $contractPath) {
 }
 Say "  本机 app 版本：$localVer；仓库契约：$contractVer"
 if ($localVer -and $contractVer -and $localVer -ne $contractVer) {
-  Warn "两端版本不一致：本机 $localVer，仓库契约 $contractVer。还原只修本机文件，拉起后仍可能在 pull 时被版本契约拦下（需升级本机，或 pull 加 -AllowVersionDrift）。"
+  Warn "两端版本不一致：本机 $localVer，仓库契约 $contractVer。pull 会保留本机启动配置（bundle / 补丁 / 模型 / 依赖），只同步可移植内容；还原脚本本身不改这点。"
 }
 
 $missing = @(Get-UnresolvedBundles)

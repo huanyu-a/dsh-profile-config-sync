@@ -12,8 +12,8 @@
 //   platformFamily    产出这份契约的平台族（windows / posix）
 //   os / arch         产出机器的操作系统 / 架构
 //
-// 兼容性铁律：**旧契约没有新字段时，一律按「兼容」处理**，
-// 绝不让新插件在旧仓库上拒绝拉取。新字段只用于「提示」与「决定剔除哪些 bundle」。
+// 契约记录这份启动配置的来源，不是安装插件的版本上限。跨版本/未知版本时仍可拉取，
+// 但保留目标机的启动配置；单按包名过滤实验包并不能保证旧补丁或依赖在新宿主可用。
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -33,12 +33,11 @@ export function contractPath(repoRoot) {
  * 先读本平台分区，没有再回落到根目录 —— 否则 macOS 上读到的是 Windows 那份不完整契约，
  * 面板会误报「契约缺失 / 平台不明」。
  */
-export function readContract(repoRoot, platform = '') {
+export function readContract(repoRoot, platform = '', { fallbackToRoot = true } = {}) {
   try {
     const lane = platform ? join(repoRoot, 'profile', String(platform), 'host-contract.json') : ''
-    const p = lane && existsSync(lane) ? lane : contractPath(repoRoot)
-    if (!existsSync(p)) return null
-    const doc = JSON.parse(readFileSync(p, 'utf8'))
+    const p = lane && (!fallbackToRoot || existsSync(lane)) ? lane : contractPath(repoRoot)
+    const doc = JSON.parse(readFileSync(p, 'utf8').replace(/^\uFEFF/, ''))
     if (!doc || typeof doc !== 'object') return null
     // 老版本（上游 QcWyGm 时期）写的是一份残缺的「手写契约」：只有 appVersion + generatedAt + note，
     // 没有 electronVersion / platforms / platformFamily。那种文件里的 appVersion 常被填成
@@ -63,82 +62,27 @@ export function readContract(repoRoot, platform = '') {
 }
 
 /**
- * 取两个版本字符串里较大的一个（只升不降）。
- *
- * 规则：
- *  - 任一侧为空 → 用另一侧；
- *  - 数字点分段逐个比（1.10.0 > 1.9.9），缺省段按 0；
- *  - 带预发布后缀（-rc.1 / -beta）视为**比同版本正式版小**；两侧都是预发布时按字符串比较；
- *  - 完全比不出来（格式异常）→ 保持既有值，不做决定。
+ * 契约必须和被选择的启动配置来自同一个分区。某个平台只有契约或提示词时，
+ * 不能因此用它的版本去给另一分区的 package.json/补丁背书。
  */
-function parseVersion(v) {
-  const text = String(v || '').trim()
-  if (!text) return null
-  const m = /^v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?/.exec(text)
-  if (!m) return null
-  return { nums: m[1].split('.').map((n) => Number(n) || 0), pre: m[2] || '' }
+export function profileSnapshot(repoRoot, platform = '') {
+  if (!repoRoot) return { dir: '', contract: null }
+  const lane = platform && join(repoRoot, 'profile', platform)
+  if (lane && existsSync(join(lane, 'package.json'))) {
+    return { dir: lane, contract: readContract(repoRoot, platform, { fallbackToRoot: false }) }
+  }
+  return { dir: join(repoRoot, 'profile'), contract: readContract(repoRoot) }
 }
 
-function pickHigherVersion(existing, local) {
-  if (!existing) return local
-  if (!local) return existing
-  if (existing === local) return existing
-  const a = parseVersion(existing)
-  const b = parseVersion(local)
-  if (!a || !b) return existing
-  const len = Math.max(a.nums.length, b.nums.length)
-  for (let i = 0; i < len; i += 1) {
-    const x = a.nums[i] || 0
-    const y = b.nums[i] || 0
-    if (x !== y) return y > x ? local : existing
-  }
-  // 数字段相同：正式版 > 预发布版
-  if (a.pre === b.pre) return existing
-  if (!a.pre) return existing
-  if (!b.pre) return local
-  return b.pre > a.pre ? local : existing
-}
-
-/**
- * 把「本机实测事实」合成一份契约。
- *
- * preserveExisting：若仓库里已有契约，保留它已有的 platforms 并集，
- * 只补本机平台 —— 这样契约记录的是「被哪些平台验证过」，
- * 而不是「最后是谁推的」。这正是跨端要的形态：A 机推、B 机推、
- * 契约里两个平台都在，谁拉都不被误判。
- */
-export function buildContract(local, repoRoot) {
-  const existing = repoRoot ? readContract(repoRoot) : null
-  const platforms = new Set()
-  if (existing && existing.platforms.length) {
-    for (const p of existing.platforms) platforms.add(p)
-  }
-  if (local && local.os) {
-    // 大小写去重：contract 里可能已有 'windows'（老版本/手工改过），本机是 'Windows'，
-    // 直接 add 会让同一个平台在清单里出现两次，跨端判断与面板显示都会看花。
-    const os = String(local.os)
-    const same = [...platforms].find((p) => String(p).toLowerCase() === os.toLowerCase())
-    if (!same) platforms.add(os)
-  }
-
-  // appVersion / electronVersion：只升不降。
-  // 旧规则是「已存在就不动」，本意是防止较旧那台把契约拉低 —— 但升级较新的那台时同样不动，
-  // 于是契约永远停在旧版本号：每次 pull 都报「两端版本不同」，直到有人手工改文件。
-  // 现在按版本段比较，取较大的那个；比不出来（预发布后缀、格式异常）时保持原值不动。
-  const existingVersion = existing ? existing.appVersion : ''
-  const localVersion = local ? String(local.dshVersion || '') : ''
-  const appVersion = pickHigherVersion(existingVersion, localVersion)
-
-  const existingElectron = existing ? existing.electronVersion : ''
-  const localElectron = local ? String(local.electronVersion || '') : ''
-
+/** 用产出快照的宿主版本原样记录，包括预发布号；不再取仓库里的最大版本。 */
+export function buildContract(local = {}) {
   return {
-    appVersion,
-    electronVersion: pickHigherVersion(existingElectron, localElectron),
-    platforms: [...platforms].sort(),
-    platformFamily: String((local && local.osFamily) || (existing && existing.platformFamily) || ''),
-    os: String((local && local.os) || (existing && existing.os) || ''),
-    arch: String((local && local.arch) || (existing && existing.arch) || ''),
+    appVersion: String(local.dshVersion || ''),
+    electronVersion: String(local.electronVersion || ''),
+    platforms: local.os ? [String(local.os)] : [],
+    platformFamily: String(local.osFamily || ''),
+    os: String(local.os || ''),
+    arch: String(local.arch || ''),
   }
 }
 
@@ -156,53 +100,21 @@ export function contractText(contract) {
 }
 
 /**
- * 判断本机能否直接铺这份契约。
- *
- * 返回 { level, reason, dropExperimental, crossPlatform }
- *   level: ok | warn | block
- *   block 只在「主版本不同」时出现（0.2.x 的 profile 铺到 0.3.x 会起不来）；
- *   跨端本身**不是** block —— Windows 推、macOS 拉是支持的用法。
+ * 决定是否保留本机的启动配置，而不是决定插件是否工作。
+ * build/RC 差异也不能证明启动配置兼容；跨平台移植另行处理。
  */
 export function checkContract(contract, local) {
   const c = contract || {}
   const l = local || {}
-  if (!c.appVersion) {
-    return { level: 'ok', reason: 'no-contract', dropExperimental: false, crossPlatform: false }
-  }
+  const crossPlatform = Boolean(l.os && c.os && String(l.os).toLowerCase() !== String(c.os).toLowerCase())
+  // 没有可用契约（老仓库/老格式）时无法证明启动配置兼容：只同步可移植内容，
+  // 启动配置留在本机。危险的历史会话仍由会话护栏单独把关。
+  if (!c.appVersion) return { level: 'warn', reason: 'no-contract', preserveProfile: true, crossPlatform }
   const localVersion = String(l.dshVersion || '')
-  if (localVersion && localVersion !== c.appVersion) {
-    const mine = majorOf(localVersion)
-    const theirs = majorOf(c.appVersion)
-    if (mine && theirs && mine !== theirs) {
-      return {
-        level: 'block',
-        reason: `major-version-mismatch:${localVersion}!=${c.appVersion}`,
-        dropExperimental: true,
-        crossPlatform: false,
-      }
-    }
-    // 同主版本、不同号：允许，但剔除实验性 bundle（沿用上游 -AllowVersionDrift 语义）
-    return {
-      level: 'warn',
-      reason: `version-drift:${localVersion}!=${c.appVersion}`,
-      dropExperimental: true,
-      crossPlatform: false,
-    }
+  if (localVersion !== c.appVersion) {
+    return { level: 'warn', reason: `version-drift:${localVersion || '?'}!=${c.appVersion}`, preserveProfile: true, crossPlatform }
   }
-  // 版本一致：再看平台。平台不同不算问题，但要告知「这份配置来自别的平台」，
-  // 面板据此提示「首次铺开后建议重启一次让 pnpm 重装原生模块」。
-  const crossPlatform = Boolean(
-    l.os && c.os && String(l.os) !== String(c.os),
-  )
-  if (crossPlatform) {
-    return {
-      level: 'ok',
-      reason: `cross-platform:${c.os}->${l.os}`,
-      dropExperimental: false,
-      crossPlatform: true,
-    }
-  }
-  return { level: 'ok', reason: '', dropExperimental: false, crossPlatform: false }
+  return { level: 'ok', reason: crossPlatform ? `cross-platform:${c.os}->${l.os}` : '', preserveProfile: false, crossPlatform }
 }
 
 /** 主版本号（0.2.2-rc.5 → 0.2）。解析失败返回空串。 */

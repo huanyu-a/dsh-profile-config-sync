@@ -65,7 +65,7 @@
   },
   "scripts": {
     "check": "node --check index.js && node --check client.js",
-    "verify": "node tools/selftest.mjs && node tools/webdav-selftest.mjs && node tools/clientcheck.mjs",
+    "verify": "node tools/selftest.mjs && node tools/webdav-selftest.mjs && node tools/clientcheck.mjs && node tools/session-compat-selftest.mjs",
     "webdav": "node tools/webdav-selftest.mjs"
   }
 }
