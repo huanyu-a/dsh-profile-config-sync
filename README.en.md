@@ -48,7 +48,7 @@ Package name **`dsh-profile-config-sync`** (the npm package `dsh-config-sync` is
 | Plugin market | Search “Config Backup & Sync” in the client's plugin market — `market-index.json` registers `source.type: npm`, so the online registry version is what gets installed |
 | Offline tgz | `pnpm add ./dsh-profile-config-sync-<version>.tgz` |
 
-**Release status**: the current documented baseline is `v0.8.5` (see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
+**Release status**: the current documented baseline is `v0.9.0` (DSH 0.3.0-rc.1 compatibility, cross-version boot-config protection and session-log guard; see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
 
 ## HTTP route admission
 
