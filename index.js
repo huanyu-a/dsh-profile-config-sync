@@ -21,6 +21,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { gunzipSync } from 'node:zlib'
+import { StringDecoder } from 'node:string_decoder'
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { writeFileAtomicSync } from './runtime/atomic-write.mjs'
 import { SETTINGS_SOURCES, settingsSourcePath as settingsSourcePathOf, zeroVolatileFields } from './runtime/settings-sources.mjs'
@@ -795,7 +796,7 @@ function unresolvedBundles(bundles, profileDir, appRoot) {
   const inAsar = asarBundleNames(appRoot)
   const missing = []
   for (const b of bundles) {
-    const rel = String(b).replace(/\//g, '\\')
+    const rel = String(b)
     let found = false
     for (const root of searchRoots) {
       if (isFile(join(root, rel, 'package.json'))) { found = true; break }
@@ -808,7 +809,7 @@ function unresolvedBundles(bundles, profileDir, appRoot) {
 }
 
 function missingDeps(deps, profileDir) {
-  return deps.filter((d) => !isDir(join(profileDir, 'node_modules', String(d).replace(/\//g, '\\'))))
+  return deps.filter((d) => !isDir(join(profileDir, 'node_modules', String(d))))
 }
 
 /**
@@ -5056,17 +5057,23 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
     }
   })
 
-  const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  // 子进程输出按 chunk 到达，中文/emoji 可能被切成两半；必须用 StringDecoder 跨块续接，
+  // 否则日志会出现乱码，错误提示也跟着糊掉。
+  const outDecoder = new StringDecoder('utf8')
+  const errDecoder = new StringDecoder('utf8')
+  const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: gitProbeEnv(settings) })
   livePushChild = child
   livePushCancelled = false
-  child.stdout.on('data', (c) => appendLog(c, false))
-  child.stderr.on('data', (c) => appendLog(c, true))
+  child.stdout.on('data', (c) => appendLog(outDecoder.write(c), false))
+  child.stderr.on('data', (c) => appendLog(errDecoder.write(c), true))
   child.once('error', (e) => {
     const msg = String((e && e.message) || e)
     appendLog(`\n[error] ${msg}\n`)
     finish(false, msg)
   })
   child.once('exit', async (code) => {
+    appendLog(outDecoder.end(), false)
+    appendLog(errDecoder.end(), true)
     // 3 是 capture/apply 的「另一个同步动作正在进行」：什么都没做，但也不是故障。
     // 按失败处理会让面板变红，还会从 tail 里随便挑一行当原因（实测会挑到「接着执行（二选一）」）。
     if (code === 3) { finish(true, null, { skipped: true }); return }

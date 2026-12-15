@@ -15,17 +15,17 @@
 
 import { spawnSync } from 'node:child_process'
 import {
-  closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync,
+  closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
   readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, lstatSync,
 } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { homedir, hostname } from 'node:os'
+import { homedir, hostname, tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
   IS_WIN, SEP, appRootCandidates, appRootLayout, clientExecutable, dshHome as resolveDshHome,
-  defaultWorkspaceHome, findGit, hostNodeExe, isAppRoot, isDir, isFile, platformFamily,
+  defaultWorkspaceHome, findGit, findSsh, hostNodeExe, isAppRoot, isDir, isFile, platformFamily,
   readAppVersion as platformAppVersion, readElectronVersion as platformElectronVersion,
 } from './platform.mjs'
 import { buildContract, checkContract, contractText, profileSnapshot } from './contract.mjs'
@@ -2351,6 +2351,76 @@ function ensureOwnRepo(repoRoot) {
   return { ok: true, top: got }
 }
 
+
+/** git 子进程环境：把插件设置里的 sshKey 变成 GIT_SSH_COMMAND（与宿主探针/生成脚本同语义）。 */
+function applySshKeyEnv(syncSettings) {
+  if (process.env.GIT_SSH_COMMAND) return
+  const key = String((syncSettings && syncSettings.sshKey) || '').trim()
+  if (!key || !isFile(key)) return
+  const sshExe = findSsh()
+  if (!sshExe) return
+  process.env.GIT_SSH_COMMAND = `"${sshExe}" -i "${key}" -o BatchMode=yes -o StrictHostKeyChecking=accept-new`
+}
+
+/** 云端仓库是否为空。与宿主 probeRemote 同判据：ls-remote 0 分支=空；有分支再看树里有没有文件。 */
+function probeRemoteForInit(remoteUrl) {
+  const ls = spawnSync('git', ['ls-remote', '--heads', remoteUrl], { encoding: 'utf8', timeout: 30000 })
+  if (ls.error || ls.status !== 0) {
+    const why = String((ls.stderr || ls.stdout || (ls.error && ls.error.message) || '')).trim().split(/\r?\n/)[0]
+    return { ok: false, error: `连不上云端仓库（${why || '网络或认证失败'}）：初始化推送要先确认云端是空仓库` }
+  }
+  const heads = String(ls.stdout || '').split(/\r?\n/).filter((l) => l.includes('refs/heads/')).length
+  if (heads === 0) return { ok: true, heads: 0, files: 0 }
+  let dir = ''
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'dcs-probe-'))
+    const init = spawnSync('git', ['init', '--bare', '--quiet', dir], { encoding: 'utf8', timeout: 15000 })
+    if (init.status !== 0) return { ok: true, heads, files: null }
+    let fetched = spawnSync('git', ['-C', dir, 'fetch', '--depth', '1', '--no-tags', '--filter=blob:none', remoteUrl, 'HEAD'], { encoding: 'utf8', timeout: 45000 })
+    if (fetched.status !== 0) fetched = spawnSync('git', ['-C', dir, 'fetch', '--depth', '1', '--no-tags', remoteUrl, 'HEAD'], { encoding: 'utf8', timeout: 45000 })
+    if (fetched.status !== 0) return { ok: true, heads, files: null }
+    const tree = spawnSync('git', ['-C', dir, 'ls-tree', '-r', '--name-only', 'FETCH_HEAD'], { encoding: 'utf8', timeout: 15000 })
+    if (tree.status !== 0) return { ok: true, heads, files: null }
+    return { ok: true, heads, files: String(tree.stdout || '').split(/\r?\n/).filter((l) => l.trim()).length }
+  } catch {
+    return { ok: true, heads, files: null }
+  } finally {
+    if (dir) { try { rmSync(dir, { recursive: true, force: true }) } catch { } }
+  }
+}
+
+/**
+ * 本机仓库还没有 .git 时，首次推送=初始化推送：
+ * 先确认云端是空的，再 git init + origin + 写骨架（capture 会写）。
+ * Windows sync.ps1 的 Initialize-EmptyRepo 在 Node 引擎里的等价实现。
+ */
+function prepareEmptyRepoForPush(repoRoot, remoteUrl) {
+  if (!remoteUrl) {
+    return { ok: false, error: `本机仓库还是空的（${repoRoot}），也没读到云端仓库地址：请先在面板「云端仓库」里填好地址并保存` }
+  }
+  const probe = probeRemoteForInit(remoteUrl)
+  if (!probe.ok) return probe
+  if (probe.files === null) {
+    return { ok: false, error: '连不上云端仓库、或无法确认它是不是空仓库：初始化推送已停止' }
+  }
+  if (probe.files > 0) {
+    return { ok: false, error: `云端仓库已经有内容（${probe.files} 个文件）：本机还是空的，请先执行「拉取」` }
+  }
+  mkdirSync(repoRoot, { recursive: true })
+  console.log('')
+  console.log('== 初始化仓库（首次推送） ==')
+  console.log(`  目录：${repoRoot}`)
+  console.log(`  云端：${remoteUrl}（空仓库）`)
+  let init = gitRun(repoRoot, ['init', '--initial-branch=main'], 60000)
+  if (init.code !== 0) init = gitRun(repoRoot, ['init'], 60000)
+  if (init.code !== 0) return { ok: false, error: `git init 失败：${init.err || init.error}` }
+  const cur = gitRun(repoRoot, ['remote', 'get-url', 'origin'], 15000)
+  const setRemote = gitRun(repoRoot, cur.code === 0 ? ['remote', 'set-url', 'origin', remoteUrl] : ['remote', 'add', 'origin', remoteUrl], 30000)
+  if (setRemote.code !== 0) return { ok: false, error: `给仓库加 origin 失败：${setRemote.err || setRemote.error}` }
+  console.log('已初始化空仓库并指向 origin')
+  return { ok: true, heads: probe.heads, emptyBranch: probe.heads > 0 }
+}
+
 /** 把 `a=b` / `--a b` / `-a b` 混写的参数解析成对象。 */
 function parseArgs(argv) {
   const out = {}
@@ -2492,6 +2562,8 @@ export async function runCli(argv) {
   const workspaceHome = a.WorkspaceHome || a.workspaceHome || ''
   const profileName = a.ProfileName || a.profileName || 'desktop'
   const syncSettings = readSyncSettings(dshHome)
+  // 在线推送 / post-exit / 直接 CLI 都不经过生成的 .sh 脚本，sshKey 要在这里生效。
+  applySshKeyEnv(syncSettings)
   const useWebdav = webdavActive(syncSettings)
   const w = normalizeWebdav(syncSettings)
 
@@ -2526,6 +2598,7 @@ export async function runCli(argv) {
       return 0
     }
     if (cmd === 'push') {
+      let emptyBranch = false
       if (useWebdav) {
         if (!isSecureUrl(w.url)) {
           console.error('WebDAV 地址不是 https（明文传输密码有风险）；确需使用请设 DSH_SYNC_ALLOW_INSECURE=1')
@@ -2538,7 +2611,13 @@ export async function runCli(argv) {
           if (probe.files > 0) { console.error('云端 WebDAV 已有内容，本机还是空的，请先执行拉取'); return 1 }
           mkdirSync(repoRoot, { recursive: true })
         }
+      } else if (!existsSync(join(repoRoot, '.git'))) {
+        const prep = prepareEmptyRepoForPush(repoRoot, String(syncSettings.remoteUrl || a.RemoteUrl || a.remoteUrl || '').trim())
+        if (!prep.ok) { console.error(prep.error); return 1 }
+        emptyBranch = prep.emptyBranch === true
       }
+      console.log('')
+      console.log('== 抓取配置 ==')
       const r = capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName })
       for (const c of r.changed) console.log(`  + ${c}`)
       for (const e of r.errors) console.error(`  [!] ${e}`)
@@ -2549,6 +2628,7 @@ export async function runCli(argv) {
         // 先确认这个目录就是仓库根：否则 git 会向上找到外层仓库，改到别人的仓库上去。
         const own = ensureOwnRepo(repoRoot)
         if (!own.ok) { console.error(own.error); return 1 }
+        console.log('== 提交 ==')
         const add = gitRun(repoRoot, ['add', '-A'])
         if (add.code !== 0) { console.error(`git add 失败：${add.err || add.error}`); return 1 }
         const dirty = gitRun(repoRoot, ['status', '--porcelain'], 60000)
@@ -2567,8 +2647,10 @@ export async function runCli(argv) {
           console.error('本机仓库没有 origin：先在面板「云端仓库」里填远端地址并保存，再推送')
           return 1
         }
+        console.log('== 推送到远端 ==')
         const hasUpstream = gitRun(repoRoot, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], 60000).code === 0
-        const pushed = hasUpstream ? gitRun(repoRoot, ['push']) : gitRun(repoRoot, ['push', '-u', 'origin', 'HEAD'])
+        const forceArgs = emptyBranch ? ['--force-with-lease'] : []
+        const pushed = hasUpstream ? gitRun(repoRoot, ['push', ...forceArgs]) : gitRun(repoRoot, ['push', ...forceArgs, '-u', 'origin', 'HEAD'])
         if (pushed.code !== 0) {
           console.error(`git push 失败：${pushed.err || pushed.error}`)
           console.error('改动已提交在本地，修好认证/网络后重跑推送即可')
