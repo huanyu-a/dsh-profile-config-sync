@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.0...v0.9.1) (2026-12-16)
+
+
+### Bug Fixes
+
+* **sync:** 修复 issue [#30](https://github.com/huanyu-a/dsh-profile-config-sync/issues/30) scoped 包误判，适配 DSH 0.3.0-rc.3 并修正打包宿主内置 bundle 体检 ([dd30b42](https://github.com/huanyu-a/dsh-profile-config-sync/commit/dd30b42585b12dba99769be9c10310560dd29103))
+
 ## [0.9.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.8.5...v0.9.0) (2026-12-13)
 
 
