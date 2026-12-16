@@ -17,9 +17,9 @@
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { apply } from '../index.js'
+import { apply, missingDeps, unresolvedBundles } from '../index.js'
 import { readAppVersion } from '../runtime/platform.mjs'
 
 const IS_WIN = process.platform === 'win32'
@@ -3827,6 +3827,65 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   check('宿主不再无条件调 powershell 生成执行体（按平台分支）',
     idxSrc2.includes('postExitScriptName()') && idxSrc2.includes("if (!IS_WIN)"),
     'index.js 缺少平台分支')
+}
+
+// ── issue #30：scoped 包（@scope/name）在 macOS / Linux 上不能被误判缺失 ──
+{
+  const iStage = mkdtempSync(join(tmpdir(), 'cfg-sync-scoped-'))
+  const iProfile = join(iStage, 'profile')
+  const iApp = join(iStage, process.platform === 'darwin' ? 'Fake.app' : 'app')
+  const iRes = process.platform === 'darwin' ? join(iApp, 'Contents', 'Resources') : join(iApp, 'resources')
+  // profile/node_modules 里真实存在的 scoped 依赖与 bundle
+  for (const spec of ['@scope/present', 'plain-dep']) {
+    mkdirSync(join(iProfile, 'node_modules', spec), { recursive: true })
+    writeFileSync(join(iProfile, 'node_modules', spec, 'package.json'), JSON.stringify({ name: spec, version: '1.0.0' }))
+  }
+  writeFileSync(join(iProfile, 'package.json'), JSON.stringify({
+    dependencies: { '@scope/present': '1.0.0', 'plain-dep': '1.0.0' },
+    dsh: { profile: { bundles: ['@scope/present', '@deepseek-ai/dsh-base'] } },
+  }))
+  // 假 appRoot：解包版的 host node_modules + 一个只带 header 的 app.asar（模拟打包版自带 bundle 清单）
+  mkdirSync(join(iRes, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'host-only'), { recursive: true })
+  writeFileSync(join(iRes, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'host-only', 'package.json'), JSON.stringify({ name: '@deepseek-ai/host-only' }))
+  writeFileSync(join(iRes, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.3' }))
+  const asarHeader = JSON.stringify({ files: { dsh: { files: { node_modules: { files: {
+    '@deepseek-ai': { files: { 'dsh-base': { files: {} } } },
+  } } } } } })
+  const asarBuf = Buffer.alloc(16 + Buffer.byteLength(asarHeader))
+  asarBuf.writeUInt32LE(4, 0)
+  asarBuf.writeUInt32LE(Buffer.byteLength(asarHeader), 12)
+  Buffer.from(asarHeader).copy(asarBuf, 16)
+  writeFileSync(join(iRes, 'app.asar'), asarBuf)
+
+  const iMissingDeps = missingDeps(['@scope/present', 'plain-dep', '@scope/absent'], iProfile)
+  check('issue #30：scoped 依赖已安装时不再误报缺失，真正缺的仍报',
+    iMissingDeps.length === 1 && iMissingDeps[0] === '@scope/absent', JSON.stringify(iMissingDeps))
+  const iUnresolved = unresolvedBundles(
+    ['@scope/present', '@deepseek-ai/host-only', '@deepseek-ai/dsh-base', '@deepseek-ai/absent'],
+    iProfile, iApp)
+  check('issue #30：scoped bundle 在 profile / host node_modules / asar 清单里都认得，真正缺的仍报',
+    iUnresolved.length === 1 && iUnresolved[0] === '@deepseek-ai/absent', JSON.stringify(iUnresolved))
+  check('issue #30：修复不依赖手工改分隔符 —— win32.path.join 本身就接受 /（跨平台同一份代码）',
+    win32.join('C:\\profile\\node_modules', '@scope/present', 'package.json') === 'C:\\profile\\node_modules\\@scope\\present\\package.json')
+  rmSync(iStage, { recursive: true, force: true })
+}
+
+// ── DSH 0.3.0-rc.3：真实 Electron 宿主里 app.asar 被挂载成目录，内置 bundle 清单要走挂载枚举 ──
+{
+  const mStage = mkdtempSync(join(tmpdir(), 'cfg-sync-asar-mount-'))
+  const mApp = join(mStage, process.platform === 'darwin' ? 'Fake.app' : 'app')
+  const mRes = process.platform === 'darwin' ? join(mApp, 'Contents', 'Resources') : join(mApp, 'resources')
+  // 模拟 Electron 的 asar 挂载形态：app.asar 是目录，不能 statSync().isFile()，也不能 openSync(asar, 'r')
+  mkdirSync(join(mRes, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-mount'), { recursive: true })
+  writeFileSync(join(mRes, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-mount', 'package.json'),
+    JSON.stringify({ name: '@deepseek-ai/dsh-mount', version: '0.3.0-rc.3' }))
+  mkdirSync(join(mRes, 'app.asar', 'dsh', 'node_modules', 'plain-mount'), { recursive: true })
+  const mMissingProfile = join(mStage, 'empty-profile')
+  const mUnresolved = unresolvedBundles(
+    ['@deepseek-ai/dsh-mount', 'plain-mount', '@deepseek-ai/absent'], mMissingProfile, mApp)
+  check('asar 挂载成目录的宿主里也能枚举自带 bundle（scoped 与普通包），真正缺的仍报',
+    mUnresolved.length === 1 && mUnresolved[0] === '@deepseek-ai/absent', JSON.stringify(mUnresolved))
+  rmSync(mStage, { recursive: true, force: true })
 }
 
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }

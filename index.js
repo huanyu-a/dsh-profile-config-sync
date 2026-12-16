@@ -263,7 +263,9 @@ function readRegistryAppRoot() {
     const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
       { windowsHide: true, timeout: 8000, encoding: 'utf8' })
     const value = String(out || '').trim().replace(/[\\/]+$/, '')
-    if (value && (pfIsFile(join(value, 'resources', 'app.asar')) || pfIsFile(join(value, 'resources', 'app', 'package.json')))) {
+    // Electron-as-node 宿主里 resources/app.asar 是挂载成目录的（isFile 为 false），
+    // 所以用平台层的 isAppRoot（接受挂载态目录与解包版），不能只看 app.asar 是不是普通文件。
+    if (value && pfIsAppRoot(value)) {
       registryAppRootCache = value
     }
   } catch { /* 读不到就退回按位置探测 */ }
@@ -751,8 +753,34 @@ function readBundles(profileDir) {
 }
 
 /**
+ * 打完包的 Electron 宿主里，`app.asar` 是**挂载成目录**的：statSync 报 isDirectory()，
+ * 原生 openSync(asar, 'r') 还会 ENOENT（0.3.0-rc.3 实测）。这时直接 readdir 挂载点里的
+ * dsh/node_modules（普通包一层，scoped 包 @scope/name 两层）才是真实可用的枚举方式。
+ * 普通 Node（自检、CLI）没有挂载，返回 null，交给下面的 asar 头解析。
+ */
+function asarBundleNamesMounted(asar) {
+  for (const rel of [['dsh', 'node_modules'], ['node_modules']]) {
+    const dir = join(asar, ...rel)
+    if (!isDir(dir)) continue
+    try {
+      const names = []
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith('@')) { names.push(name); continue }
+        names.push(name)
+        let children = []
+        try { children = readdirSync(join(dir, name)) } catch { /* 读不动的 scope 目录不算 */ }
+        for (const child of children) names.push(`${name}/${child}`)
+      }
+      return names
+    } catch { /* 换下一个候选布局 */ }
+  }
+  return null
+}
+
+/**
  * 打包版客户端把宿主 bundle 塞在 app.asar 里（dsh/node_modules/<pkg>），磁盘上没有目录。
  * 只查路径会把 asar 版的 20 多个自带 bundle 全判成「缺失」，进而误删实验性 bundle —— 所以读包内包名。
+ * 先走 Electron 的 asar 挂载目录（真实宿主），再走普通 Node 的 asar 头解析（自检 / CLI）。
  * 读不到（没 node 运行环境/头损坏）返回 null，调用方当作「判不了」，不要报缺失。
  */
 let asarNamesCache = new Map()
@@ -762,53 +790,63 @@ function asarBundleNames(appRoot) {
   if (!asar) return null
   if (asarNamesCache.has(asar)) return asarNamesCache.get(asar)
   let names = null
-  try {
-    if (isFile(asar)) {
-      const fd = openSync(asar, 'r')
-      try {
-        const head = Buffer.alloc(16)
-        readSync(fd, head, 0, 16, 0)
-        const jsonLen = head.readUInt32LE(12)
-        const json = Buffer.alloc(jsonLen)
-        readSync(fd, json, 0, jsonLen, 16)
-        const header = JSON.parse(json.toString('utf8'))
-        const root = header?.files?.dsh?.files?.node_modules || header?.files?.node_modules
-        names = []
-        const walk = (node, prefix, depth) => {
-          if (!node || !node.files || depth > 2) return
-          for (const [k, v] of Object.entries(node.files)) {
-            const name = prefix ? `${prefix}/${k}` : k
-            if (v && v.files) { names.push(name); walk(v, name, depth + 1) }
+  try { names = asarBundleNamesMounted(asar) } catch { names = null }
+  if (names === null) {
+    try {
+      if (isFile(asar)) {
+        const fd = openSync(asar, 'r')
+        try {
+          const head = Buffer.alloc(16)
+          readSync(fd, head, 0, 16, 0)
+          const jsonLen = head.readUInt32LE(12)
+          const json = Buffer.alloc(jsonLen)
+          readSync(fd, json, 0, jsonLen, 16)
+          const header = JSON.parse(json.toString('utf8'))
+          const root = header?.files?.dsh?.files?.node_modules || header?.files?.node_modules
+          names = []
+          const walk = (node, prefix, depth) => {
+            if (!node || !node.files || depth > 2) return
+            for (const [k, v] of Object.entries(node.files)) {
+              const name = prefix ? `${prefix}/${k}` : k
+              if (v && v.files) { names.push(name); walk(v, name, depth + 1) }
+            }
           }
-        }
-        walk(root, '', 1)
-      } finally { closeSync(fd) }
-    }
-  } catch { names = null }
+          walk(root, '', 1)
+        } finally { closeSync(fd) }
+      }
+    } catch { names = null }
+  }
   asarNamesCache.set(asar, names)
   return names
 }
 
-/** bundle 解析顺序与 DSH 一致：profile\node_modules 优先，再宿主的 node_modules（解包版路径 / asar 包内）。 */
-function unresolvedBundles(bundles, profileDir, appRoot) {
+/**
+ * bundle 解析顺序与 DSH 一致：profile\node_modules 优先，再宿主的 node_modules（解包版路径 / asar 包内）。
+ *
+ * issue #30：包名是 npm 写法，scoped 包形如 @scope/name。搜索根是平台路径，
+ * `/` 在 Windows 与 POSIX 上 path.join 都认，绝不能再手动换成 `\` ——
+ * 那样 macOS / Linux 上 `@scope\name` 会被当成一个完整文件名，所有 scoped 包都被误判缺失。
+ */
+export function unresolvedBundles(bundles, profileDir, appRoot) {
   const searchRoots = [join(profileDir, 'node_modules'), ...hostDshNodeModules(appRoot)]
   const inAsar = asarBundleNames(appRoot)
   const missing = []
   for (const b of bundles) {
-    const rel = String(b).replace(/\//g, '\\')
+    const name = String(b)
     let found = false
     for (const root of searchRoots) {
-      if (isFile(join(root, rel, 'package.json'))) { found = true; break }
+      if (isFile(join(root, name, 'package.json'))) { found = true; break }
     }
-    if (!found && inAsar) found = inAsar.includes(String(b))
+    if (!found && inAsar) found = inAsar.includes(name)
     // 包内清单读不到时（inAsar === null）按「判不了」放过，绝不误报缺失
     if (!found && inAsar !== null) missing.push(b)
   }
   return missing
 }
 
-function missingDeps(deps, profileDir) {
-  return deps.filter((d) => !isDir(join(profileDir, 'node_modules', String(d).replace(/\//g, '\\'))))
+/** 依赖目录是否存在。同样不能把包名里的 `/` 改成 `\`（issue #30）。 */
+export function missingDeps(deps, profileDir) {
+  return deps.filter((d) => !isDir(join(profileDir, 'node_modules', String(d))))
 }
 
 /**

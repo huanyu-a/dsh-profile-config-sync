@@ -65,7 +65,7 @@ DSH 的配置散在 `~/.dsh` 的十几处：profile、全局提示、Skills、Ag
 | 插件市场 | 客户端「插件市场 → 发现」搜「配置备份与同步」（`market-index.json` 登记的 `source.type` 是 `npm`，装的就是 registry 上的在线版） |
 | 离线 tgz | `pnpm add ./dsh-profile-config-sync-<版本>.tgz`（内网机器用这个） |
 
-**发布状态**：`v0.9.0`（适配 DSH 0.3.0-rc.1 + 跨版本启动配置保护 + 会话日志护栏）已发布；`v0.8.5` 修检查更新回归 + 更新后清理临时文件；`v0.8.4` 上传失败报原因 + 排队状态自愈 + 老客户端更新清单；`v0.8.3` 后台推送可叫停；`v0.8.2` 被占用文件不再中断推送；`v0.8.1` 模型共享补齐 PowerShell 侧；`v0.8.0` 模型配置跨机器共享（Node 侧）；`v0.7.6` 关掉开关后不再自动推拉；`v0.7.5` deleteCloud 跨引擎对齐 + 单项排除清旧副本；`v0.7.4` 反馈列表读全 + 根外路径体检剥注释；`v0.7.2` 工作区登记表双入口守护 + dry-run 计划修正；`v0.7.1` 修 Windows 自更新必失败；`v0.7.0` macOS 全面可用 + 平台分区。npm 同名包同步（`npm i dsh-profile-config-sync`）。多端测试安装：`pnpm add dsh-profile-config-sync@0.9.0`。
+**发布状态**：`v0.9.1`（修复 issue #30 scoped 包误判 + 打包宿主内置 bundle 体检 + 适配 DSH 0.3.0-rc.3）已发布；`v0.9.0`（适配 DSH 0.3.0-rc.1 + 跨版本启动配置保护 + 会话日志护栏）；`v0.8.5` 修检查更新回归 + 更新后清理临时文件；`v0.8.4` 上传失败报原因 + 排队状态自愈 + 老客户端更新清单；`v0.8.3` 后台推送可叫停；`v0.8.2` 被占用文件不再中断推送；`v0.8.1` 模型共享补齐 PowerShell 侧；`v0.8.0` 模型配置跨机器共享（Node 侧）；`v0.7.6` 关掉开关后不再自动推拉；`v0.7.5` deleteCloud 跨引擎对齐 + 单项排除清旧副本；`v0.7.4` 反馈列表读全 + 根外路径体检剥注释；`v0.7.2` 工作区登记表双入口守护 + dry-run 计划修正；`v0.7.1` 修 Windows 自更新必失败；`v0.7.0` macOS 全面可用 + 平台分区。npm 同名包同步（`npm i dsh-profile-config-sync`）。多端测试安装：`pnpm add dsh-profile-config-sync@0.9.1`。
 
 要正式发布时（需要有权限的账号，我不会擅自 push）：
 
@@ -107,6 +107,9 @@ handler 之前完成认证，并把已认证的 owner Peer 作为第三个参数
 - **非 Windows 没有互斥**：Windows 的 capture / apply 走 `Lock-SyncRun`（命名 Mutex），同一 `~/.dsh` 并发时后来者以退出码 3 结束；macOS / Linux 的引擎没有这层锁，两个动作同时跑仍可能撞文件。
 - **平台差异以面板 supported 状态为准**：当前三端引擎都覆盖 12 组；个别平台特有源若不可用，面板会标 unsupported，不会假装同步。
 - **浏览器剖面永不入库**：`browser-profiles` / `Login Data` / `Cookies` 等路径段三处硬拦（见[插件数据](#plugindata)）。
+- **`$DSH_HOME/cordis.patch.yml` 不在同步范围**：DSH 允许在 profile 补丁之外再用 home 级 `cordis.patch.yml` 覆盖配置（`ui-cua.enabled`、`offerSkill` 等也常写在这里）。这个文件目前不抓不还原；写在这里的开关只在本机生效，换机不会带走。
+- **自动电脑操作开关按平台分区**：`ui-cua` 行随平台分区同步（Windows 为 `profile/cordis.patch.yml`，macOS / Linux 为 `profile/<平台>/cordis.patch.yml`），同平台多机生效，macOS 与 Windows 之间不共享（`cua-*` 提供方行同样留在平台分区）。
+- **内置 `computer-use` 技能优先于用户目录同名技能**：DSH 0.3.0-rc.2 起（0.3.0-rc.3 仍如此），启用原生电脑操作时安装包内置的 `computer-use` 会遮蔽 `~/.dsh/skills/computer-use`（项目内同名 skill 仍优先）。插件仍原样镜像用户 skills 目录；要保留自定义版本请用项目级 skill，或在 CUA provider 行设 `offerSkill: false`。
 
 ## 跨 DSH 版本升级
 
@@ -121,6 +124,25 @@ handler 之前完成认证，并把已认证的 owner Peer 作为第三个参数
 
 这套策略不会假装「删掉几个实验性 bundle 就跨版本兼容」：宿主内置服务、旧补丁和 lockfile 仍可能不匹配，
 因此跨版本时宁可少覆盖启动配置。插件通过能力检测使用公开 API，但**不能保证 DSH 未来所有破坏性改动都无需更新插件**。
+
+### 0.3.0-rc.3 核对结果（2026-12-16）
+
+当前工作副本在本机 DSH **0.3.0-rc.3**（Electron 44.11.5、Desktop profile）上核对：插件用到的 WebServer
+路由 `auth:'required'` / owner Peer、`connection.admit`、`workspaceRegistry` 等宿主接口未变，13 条路由都在、
+插件处于 active。安装版从 rc.1 到 rc.3 的 5 条升级指南（`cua-bundle-retired`、`chat-tools`、
+`computer-use-skill`、`cua-default-enabled`、`cua-native-cleanup`）不触及本插件接口；DSH 自己会把旧的
+`@deepseek-ai/dsh-cua-bundle` 迁移为内置 `ui-cua` 配置，旧版本快照因版本漂移保护不会覆盖迁移后的启动配置。
+会话日志仍为 V4（V0–V4 未变），投影缓存 / SQLite / 工作区路径与设置源清单也都没变。
+
+两个跟最新版有关的细节也一并处理了：
+
+- **内置 bundle 体检**：打包版宿主的 `app.asar` 是挂载成目录的，现在优先从挂载目录
+  `app.asar/dsh/node_modules` 读包名清单（普通 Node 回退解析 asar 头），真实宿主里也能发现真正缺失的自带 bundle。
+- **issue #30**：scoped 包（`@scope/name`）按 npm 包名直接拼路径，不再把 `/` 改成 `\`；
+  macOS / Linux 上不会再因此把已安装的 scoped 包误报成「依赖没装 / bundle 解析不到」。
+
+声明下限仍是 `engines.dsh: ">=0.2.2-rc.5"`；本机实测的是 0.3.0-rc.3，`0.2.2-rc.5` 旧宿主准入路径由自检夹具
+（模拟旧宿主 handler 只收 req/res、经 `connection.admit` 准入）验证。
 
 ---
 

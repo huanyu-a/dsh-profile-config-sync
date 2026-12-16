@@ -48,7 +48,7 @@ Package name **`dsh-profile-config-sync`** (the npm package `dsh-config-sync` is
 | Plugin market | Search “Config Backup & Sync” in the client's plugin market — `market-index.json` registers `source.type: npm`, so the online registry version is what gets installed |
 | Offline tgz | `pnpm add ./dsh-profile-config-sync-<version>.tgz` |
 
-**Release status**: the current documented baseline is `v0.9.0` (DSH 0.3.0-rc.1 compatibility, cross-version boot-config protection and session-log guard; see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
+**Release status**: the current documented baseline is `v0.9.1` (issue #30 scoped-package fix, packaged-host bundle check and DSH 0.3.0-rc.3 compatibility; see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
 
 ## HTTP route admission
 
@@ -77,6 +77,9 @@ capability detection. The floor is measured, not guessed; tighten it only when 0
 - **No mutex off Windows**: Windows capture/apply use a named mutex (`Lock-SyncRun`, exit code 3 for a second runner); the macOS/Linux engine has no such lock.
 - **Platform differences follow the panel's supported state**: the current engines cover all 12 groups; a platform-specific source that is unavailable is marked unsupported instead of being silently skipped.
 - **Browser profiles never enter the repo**: `browser-profiles`, `Login Data`, `Cookies` and friends are blocked at three layers.
+- **`$DSH_HOME/cordis.patch.yml` is not synced**: DSH can apply a home-level `cordis.patch.yml` overlay on top of the profile patch (`ui-cua.enabled`, `offerSkill`, etc. are often placed there). This file is neither captured nor restored today; settings written there stay on this machine.
+- **Computer-use switches follow the platform lane**: the `ui-cua` entry syncs with the platform lane (Windows uses `profile/cordis.patch.yml`; macOS / Linux use `profile/<platform>/cordis.patch.yml`), so it works across same-platform machines but is not shared between macOS and Windows (`cua-*` provider rows stay in the platform lane too).
+- **The built-in `computer-use` skill outranks a user-directory skill of the same name**: since DSH 0.3.0-rc.2 (and still in 0.3.0-rc.3), with native computer use enabled the bundled `computer-use` skill shadows `~/.dsh/skills/computer-use` (a project-level skill still wins). The plugin still mirrors the user skills directory as-is; keep a custom version as a project-level skill or set `offerSkill: false` on the CUA provider row.
 
 ## Upgrading across DSH versions
 
@@ -96,6 +99,30 @@ The policy does not pretend that dropping a few experimental bundles makes a boo
 host-bound services, old patches and lockfiles can still mismatch. It deliberately under-copies boot files on
 version drift. The plugin uses capability detection and public APIs, but **cannot guarantee every future
 breaking DSH change will work without a plugin update**.
+
+### Verified against DSH 0.3.0-rc.3 (2026-12-16)
+
+The current working copy is checked against DSH **0.3.0-rc.3** on this machine (Electron 44.11.5, Desktop
+profile): the host contracts used by the plugin — WebServer route `auth:'required'` / owner Peer,
+`connection.admit`, `workspaceRegistry` — are unchanged, all 13 routes are registered and the plugin is active.
+The five upgrade guides shipped with the installed DSH between rc.1 and rc.3 (`cua-bundle-retired`, `chat-tools`,
+`computer-use-skill`, `cua-default-enabled`, `cua-native-cleanup`) do not touch this plugin's interfaces; DSH
+itself migrates the retired `@deepseek-ai/dsh-cua-bundle` into the built-in `ui-cua` configuration, and the
+version-drift protection keeps older snapshots from overwriting the migrated boot profile. Session logs are still
+V4 (V0–V4 unchanged); projection-cache / SQLite / workspace paths and the settings-source list are unchanged too.
+
+Two details tied to the latest host were fixed as well:
+
+- **Built-in bundle check**: in the packaged host `app.asar` is mounted as a directory, so the check now reads the
+  package list from the mounted `app.asar/dsh/node_modules` first (plain Node falls back to parsing the asar
+  header). Truly missing bundled packages are now detected in the real host as well.
+- **issue #30**: scoped packages (`@scope/name`) are joined by their npm package name directly instead of
+  turning `/` into `\`; macOS / Linux no longer misreport installed scoped packages as "dependencies missing /
+  bundle unresolved" because of that conversion.
+
+The declared lower bound remains `engines.dsh: ">=0.2.2-rc.5"`; this machine was exercised on 0.3.0-rc.3, while
+the `0.2.2-rc.5` legacy admission path is covered by a self-test fixture that simulates the old host handler
+(`req`/`res` only) admitting through `connection.admit`.
 
 ---
 

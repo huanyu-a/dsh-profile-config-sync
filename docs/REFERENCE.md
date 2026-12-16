@@ -104,6 +104,8 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 
 ## 两条体检的明细
 
+**依赖 / 内置 bundle 体检（`/config-sync/status`）**：依赖检查直接看 `<profile>/node_modules/<包名>` 是否为目录（目录不存在就如实报缺失，没有「判不了」兜底）；bundle 先查 profile 的 `node_modules`，再查宿主 `app/dsh/node_modules`、`app.asar.unpacked/dsh/node_modules`、`dsh/node_modules`，最后查 `app.asar` 里的 `dsh/node_modules`（或 `<asar>/node_modules`）。打包版真实 Electron 宿主把 `app.asar` 挂载成目录（`statSync` 报目录、不能按普通文件 open），这时按挂载目录 readdir 枚举（`@scope` 目录再读一层）；普通 Node 读不到挂载目录时回退解析 asar 头。挂载枚举与头解析都读不到时，bundle 才按「判不了」放过不报缺失。包名按 npm 写法直接拼路径，绝不把 `/` 换成 `\` —— macOS / Linux 上的 scoped 包（`@scope/name`）因此不再被误报缺失（issue #30）。
+
 **推送之后（capture 末尾）**：扫仓库里的**配置类文件**（`settings\*.json`、`profile\*.json`、`skills\`、`presets\`、`prompt\`、顶层 json；`conversations/workspace/mnemon/storages-record` 是会话与运行时数据，换机本就不该一致，不参与），把**不属于任何已确认根**的绝对路径抓出来，写 `~\.dsh\config-sync-absolute-paths.json`（带 `machine` 与写它时各根的值），控制台 `Warn` 一句。**不拦提交**。
 
 **这份清单只对「接收方」有意义**（0.3.43）：清单是推送时写的，本机推出去的路径在本机当然都在，摊在本机面板上只会让人以为出问题（实测 50 条里 40 多条是 `conversations\session_projcache`）。面板先比清单里的 `machine` 与本机机器名：
