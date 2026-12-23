@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.1...v0.10.0) (2026-12-23)
+
+
+### Features
+
+* **sync:** 云端单份共享备份与跨平台移植、AGENTS.md 显式合并并适配 DSH 0.3.0-rc.5 ([be15dfa](https://github.com/huanyu-a/dsh-profile-config-sync/commit/be15dfabdaeecdabbeff95a426b8b26f6a18fec6))
+
+
+### Bug Fixes
+
+* **sync:** 加固提交凭据门禁、空默认分支推送与合并/恢复摘要准确性 ([7da415c](https://github.com/huanyu-a/dsh-profile-config-sync/commit/7da415c1b4e1a1a752b2aec98a3c5c527dd53773))
+
 ## [0.9.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.0...v0.9.1) (2026-12-16)
 
 
