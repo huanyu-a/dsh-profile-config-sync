@@ -166,7 +166,7 @@ export function translatePortableText(text, ctx) {
   const hits = []
   const misses = []
   const out = String(text || '')
-    .replace(/(?:[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|%[A-Za-z0-9_]+%[\\/])[^\s"'`，。；）)】]*/g, (m) => {
+    .replace(/(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|\/mnt\/[a-z]\/|%[A-Za-z0-9_]+%[\\/])[^\s"'`，。；）)】]*/g, (m) => {
       const cleaned = m.replace(/[.,;:]+$/, '')
       const trailing = m.slice(cleaned.length)
       const t = translateWinPath(cleaned, ctx)
@@ -177,7 +177,15 @@ export function translatePortableText(text, ctx) {
       if (misses.length < 40) misses.push(cleaned)
       return m
     })
-  return { text: out, hits, misses }
+  // 另一套 POSIX 系统（macOS ↔ Linux）的绝对路径：本机存在就保持原样；不存在算未翻译，避免整条 patch 原样铺过去。
+  const posixOut = out.replace(/(?<![\w.])\/(?:home|Users|Applications|Volumes|opt|usr|var|private|Library|System|srv|etc)\/[^\s"'`，。；）)】]*/g, (m) => {
+    const cleaned = m.replace(/[.,;:]+$/, '')
+    const expanded = expandPlaceholders(cleaned, ctx && ctx.roots ? ctx : { roots: {} })
+    if (ctx && typeof ctx.exists === 'function' && ctx.exists(expanded)) return m
+    if (misses.length < 40 && !misses.includes(cleaned)) misses.push(cleaned)
+    return m
+  })
+  return { text: posixOut, hits, misses }
 }
 
 /**
@@ -186,6 +194,13 @@ export function translatePortableText(text, ctx) {
  * 本机那份是**权威**：name / private / 已有依赖的版本号都用本机的。
  * 云端的贡献：本机没有的依赖（link: 先翻译，翻不出来的丢掉）、只增不减的 bundles。
  */
+/** npm 依赖名合法性：禁止路径穿越（.. / 反斜杠 / 斜杠层级错乱 / 前导点）——云端 package.json 不可信。 */
+export function isValidDepName(name) {
+  const s = String(name || '')
+  if (!s || s.length > 214 || s.includes('..') || s.includes('\\') || /\s/.test(s)) return false
+  return /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i.test(s)
+}
+
 export function portPackageJson({ localPkg, cloudPkg, ctx }) {
   const notes = []
   const dropped = []
@@ -195,13 +210,20 @@ export function portPackageJson({ localPkg, cloudPkg, ctx }) {
   if (!local) return { pkg: null, notes: ['本机没有 package.json（新机器？先用 pull 之外的路径建一份）'], dropped }
   const deps = { ...(local.dependencies || {}) }
   for (const [name, specRaw] of Object.entries(cloud.dependencies || {})) {
+    if (!isValidDepName(name)) {
+      dropped.push(`${name}: 依赖名不合法（含路径穿越或非法字符），已拒绝写入 package.json`)
+      continue
+    }
     const spec = String(specRaw)
     if (deps[name]) {
       if (deps[name] !== spec) notes.push(`${name}: 本机 ${deps[name]} 优先于云端 ${spec}`)
       continue
     }
     if (/^link:/i.test(spec)) {
-      const t = translateWinPath(spec.slice(5), ctx)
+      const rawTarget = spec.slice(5)
+      // 两个引擎 capture 都会把本机根路径令牌化，先展开再翻译；否则 {{ROOT:userHome}}/... 永远找不到。
+      const expandedTarget = typeof ctx.expand === 'function' ? ctx.expand(rawTarget) : expandPlaceholders(rawTarget, ctx)
+      const t = translateWinPath(expandedTarget, ctx)
       if (!t) {
         dropped.push(`${name}: link:${spec.slice(5)} 在本机找不到对应目录`)
         continue
@@ -300,9 +322,15 @@ export function portWorkspaceRegistry({ localReg, cloudReg, ctx }) {
   return { registry: base, notes, skipped }
 }
 
-/** 全局提示（AGENTS.md）：只翻路径，不动内容结构，开头加一句来源说明。 */
+/** 文本里是否带另一套系统（主要是 Windows）的路径特征。 */
+export function hasWindowsPathMarkers(text) {
+  return /(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|%[A-Za-z0-9_()]+%[\\/]|\\\\(?:[A-Za-z0-9_.-]+)\\[^\\\s]|\/mnt\/[a-z]\/)/i.test(String(text || ''))
+}
+
+/** 全局提示（AGENTS.md）：只翻路径，不动内容结构，开头加一句来源说明（已有同一行说明先去掉，避免来回同步越叠越多）。 */
 export function portAgentsMd(text, ctx) {
-  const r = translatePortableText(text, ctx)
+  const raw = String(text || '').replace(/^\uFEFF/, '').replace(/^<!-- 本文件由 dsh-profile-config-sync 从另一套系统的仓库移植：[^\n]*-->\r?\n/, '')
+  const r = translatePortableText(raw, ctx)
   const header = `<!-- 本文件由 dsh-profile-config-sync 从另一套系统的仓库移植：路径已按本机实际情况改写${r.misses.length ? `；${r.misses.length} 处路径在本机找不到对应物，保持原样` : ''} -->\n`
   return { text: header + r.text, hits: r.hits, misses: r.misses }
 }

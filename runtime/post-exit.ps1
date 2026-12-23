@@ -33,6 +33,8 @@ param(
   # 强杀残留客户端只在「插件自己请求过关闭」时允许（见 index.js closeRequested）；
   # 被动等待不该偷偷杀掉用户收进托盘的客户端。
   [switch]$CloseWhenIdle,
+  # 用户在面板明确点了「立即推送 / 拉取（退出后执行）」：不受自动推送/拉取开关约束
+  [switch]$Manual,
   # ---- 仅 -Mode restore 用：还原到哪份快照 ----
   [string]$BackupDir = '',
   # 备份类型：profile（配置快照，默认）/ plugin（插件本体备份）/ session（会话目录备份）
@@ -118,6 +120,7 @@ if ($Phase -eq 'wait') {
   if ($RepoRoot) { $relay += @('-RepoRoot', $RepoRoot) }
   if ($AppRoot) { $relay += @('-AppRoot', $AppRoot) }
   if ($Restart) { $relay += '-Restart' }
+  if ($Manual) { $relay += '-Manual' }
   if ($BackupDir) { $relay += @('-BackupDir', $BackupDir) }
   if ($PluginDir) { $relay += @('-PluginDir', $PluginDir) }
   if ($UpdateVersion) { $relay += @('-UpdateVersion', $UpdateVersion) }
@@ -262,7 +265,7 @@ $ResultFile = Join-Path $DshHome 'auto-sync-result.json'
 # 接管互斥锁：等待阶段记的是那个等候进程的 pid，这里换成真正干活的进程；
 # 别的同步动作看到这把锁（且 pid 活着）就会排队等待/放弃，不会两个一起改配置。
 try {
-  $null = Write-TextAtomic (Join-Path $DshHome 'auto-sync.lock') ([ordered]@{ pid = $PID; mode = $Mode; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } | ConvertTo-Json)
+  $null = Write-TextAtomic (Join-Path $DshHome 'auto-sync.lock') ([ordered]@{ pid = $PID; mode = $Mode; manual = [bool]$Manual; at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() } | ConvertTo-Json)
 } catch { }
 # 结果文件给客户端下次启动读：ok/mode/at/code/message/restored/log (+ notices)
 function Write-Result([bool]$ok, [int]$code, [string]$message, [bool]$restored) {
@@ -414,7 +417,7 @@ Log ("仓库：{0}" -f $RepoRoot)
 # DSH 退出之前把它关掉。宿主那边 cancelWatcher 会尽力杀进程，可跨平台 kill 不保证成功
 # （explorer 中转、权限、进程已改组）——所以脚本自己也要看一眼设置，关了就放弃。
 # 实测缺陷：Windows 上关掉「退出时自动推送」后重启，仍然自动推了一次。
-if ($Mode -eq 'push' -or $Mode -eq 'pull') {
+if (($Mode -eq 'push' -or $Mode -eq 'pull') -and -not $Manual) {
   $switchOn = $true
   try {
     $sf = Join-Path $DshHome 'dsh-config-sync.json'

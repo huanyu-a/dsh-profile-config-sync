@@ -1328,7 +1328,7 @@ function Expand-TokenText([string]$text, $roots) {
 # 文本里还剩哪些没展开的占位符（apply 用；返回去重后的 token 列表）
 function Get-MissingTokens([string]$text) {
   if (-not $text) { return @() }
-  $m = [regex]::Matches($text, '\{\{(APP_ROOT|DSH_HOME|WORKSPACE_HOME|ROOT:[A-Za-z0-9_.\-]+)\}\}')
+  $m = [regex]::Matches($text, '\{\{(APP_ROOT|DSH_HOME|WORKSPACE_HOME|ROOT:[^{}\s]+)\}\}')
   $set = @{}
   foreach ($x in $m) { $set[$x.Value] = $true }
   return @($set.Keys)

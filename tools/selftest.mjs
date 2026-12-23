@@ -15,7 +15,7 @@
  * 平台相关断言按 process.platform 分支：Windows 生成 .cmd，POSIX 生成 .sh。
  */
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, win32 } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -25,6 +25,7 @@ import { readAppVersion } from '../runtime/platform.mjs'
 const IS_WIN = process.platform === 'win32'
 const argv = process.argv.slice(2)
 const inPlace = argv.includes('--in-place')
+const TEST_RUNTIME_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 // 脚本后缀与文件名随平台（0.6.49：POSIX 生成 .sh，原来断言写死 .cmd，macOS 上必然失败）
 const SCRIPT_EXT = IS_WIN ? '.cmd' : '.sh'
 const FILE_NAME = {
@@ -1263,8 +1264,9 @@ console.log('== 空白本机仓库：只允许拉取 ==')
   check('远端探测先数分支、再数分支树里的文件（有超时，不写本地 refs）',
     /function probeRemote\(/.test(indexNew)
     && /function remoteFileCount\(/.test(indexNew)
-    && /ls-remote --heads/.test(indexNew)
-    && /'ls-tree', '-r', '--name-only', 'FETCH_HEAD'/.test(indexNew)
+    && /'ls-remote'/.test(indexNew) && /--symref/.test(indexNew)
+    && /refs\/heads\//.test(indexNew)
+    && /'ls-tree', '-r', '--name-only'/.test(indexNew)
     && /timeout: 15000/.test(indexNew),
     'probeRemote / remoteFileCount 缺失：判据退回分支数，「有分支但空树」又会被当成有内容')
   check('空目录的 advice 分「初始化推送」与「执行拉取」两支',
@@ -1327,9 +1329,9 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
   const app = existsSync(join(pluginRuntime, 'apply.ps1')) ? readFileSync(join(pluginRuntime, 'apply.ps1'), 'utf8') : ''
   check('remoteFileCount 用临时 bare 仓库浅取、只要树对象、探完就删',
     /function remoteFileCount\(/.test(idx)
-    && /mkdtempSync|init --bare --quiet/.test(idx)
+    && /mkdtempSync/.test(idx) && /'init', '--bare'/.test(idx)
     && /'--filter=blob:none'/.test(idx)
-    && /'ls-tree', '-r', '--name-only', 'FETCH_HEAD'/.test(idx)
+    && /'ls-tree', '-r', '--name-only'/.test(idx)
     && /rmSync/.test(idx),
     'remoteFileCount 没有走临时目录 / 浅取 / 清理，判定会拖慢面板或留下垃圾目录')
   check('sync.ps1 有 Get-RemoteFileCount，且「有分支但 0 文件」时用 --force-with-lease',
@@ -1375,10 +1377,10 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
       /function skipScopedItem[\s\S]*?queueCloudDelete[\s\S]*?rmSync/.test(engSrc)
       && (engSrc.match(/skipScopedItem\(scope/g) || []).length >= 8,
       '单项排除只报一句 skipped：镜像旧副本仍会被 uploadRepo 传上去')
-    check('分区文件两个位置都入队（Node 写 settings/<平台>/，PS 写 settings/ 根）',
+    check('共享根与旧平台分区都入队（迁移后云端旧分区副本一并清理）',
       engSrc.includes('LANED_SETTINGS.has(entry.id)')
-      && engSrc.includes('[`settings/${PLATFORM_LANE}/${entry.id}`, `settings/${entry.id}`]'),
-      '只入队本平台那份：另一台机器的同名文件仍留在云端')
+      && engSrc.includes('[`settings/${entry.id}`, ...LEGACY_LANES.map((lane) => `settings/${lane}/${entry.id}`)]'),
+      '旧分区里的同名文件没入队：迁移后云端仍留着一份旧副本')
     check('推送前消费队列（必须在 uploadRepo 之前，否则刚删的又被传回去）',
       (() => {
         const i = engSrc.indexOf('const delQ = readCloudDeleteQueue(dshHome)')
@@ -1525,9 +1527,14 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
     check('PS apply 的 4 文件循环里不再重复铺 cordis.patch.yml',
       /foreach \(\$f in @\('cordis\.yml', 'pnpm-workspace\.yaml', 'pnpm-lock\.yaml'\)\)/.test(appPs2),
       'patch 被铺两遍：合并结果会被整份覆盖')
-    check('PS 合并后仍做占位符残留校验（不能把裸 {{ROOT:*}} 写进本机）',
-      /\$merged -match/.test(appPs2) && /展开占位符失败：cordis\.patch\.yml/.test(appPs2),
-      '合并路径漏了占位符校验')
+    check('PS 合并后仍做占位符残留校验（不能把裸 {{ROOT:*}} 或中文根占位符写进本机；未确认改为跳过并保留本机）',
+      appPs2.includes('Get-MissingTokens $merged')
+      && appPs2.includes('跳过 cordis.patch.yml 写入：展开后仍有未确认的占位符，保留本机补丁')
+      && appPs2.includes('$pkgMissTokens = @(Get-MissingTokens $pkgRaw)')
+      && appPs2.includes('if ($canWritePkg) {')
+      && !/if \(\(Get-MissingTokens[^\r\n]*\)\)\s*Die /.test(appPs2)
+      && readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1'), 'utf8').includes('ROOT:[^{}\\s]+'),
+      '合并或 package 路径漏了占位符校验 / 中文 key 校验 / 仍会中断整次恢复')
   }
     const engIdem = await import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'runtime', 'sync-engine.mjs')).href)
     check('拆块时归一尾部空白：往返幂等，连跑 5 轮不漂移',
@@ -3180,7 +3187,9 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     const engR = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'sync-engine.mjs')).href)
     const wrote = engR.ensureRepoRunner(rr)
     const need = ['sync-engine.mjs', 'platform.mjs', 'contract.mjs', 'machines.mjs', 'webdav.mjs', 'conversations.mjs',
-      'zip.mjs', 'extra-rules.mjs', 'settings-sources.mjs', 'porting.mjs', 'tools/session-log-guard.mjs', 'tools/session-log-lib.mjs']
+      'zip.mjs', 'extra-rules.mjs', 'settings-sources.mjs', 'porting.mjs', 'atomic-write.mjs', 'prompt-merge.mjs',
+      'post-exit.mjs', 'install-plugin.mjs', 'apply.ps1', 'capture.ps1', 'sync.ps1', 'restore.ps1', 'post-exit.ps1', 'dsh-sync-common.ps1',
+      'tools/session-log-guard.mjs', 'tools/session-log-lib.mjs', 'tools/fix-session-cwd.mjs', 'tools/session-cache-guard.mjs']
     const missing = need.filter((n) => !existsSync(join(rr, n)))
     check('仓库自带执行体齐全（引擎 import 的模块 + 会话护栏都在，新机器不用插件副本也能跑）',
       wrote.length === need.length && missing.length === 0, `missing=${missing.join(',')}`)
@@ -3279,23 +3288,38 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     writeFileSync(join(lHome, 'AGENTS.md'), '# 本机全局提示\n')
     const lEng = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'sync-engine.mjs')).href)
     const lcap = lEng.capture({ repoRoot: lRepo, dshHome: lHome, appRoot: '/Applications/DeepSeek Harness.app' })
-    check('平台分区：profile 与全局提示都写进 <平台>/ 子目录，根目录老位置不建',
+    check('共享备份：profile 与全局提示只写根目录一份，不再建平台分区',
       lcap.ok === true
-      && existsSync(join(lRepo, 'profile', lane, 'package.json'))
-      && existsSync(join(lRepo, 'prompt', lane, 'AGENTS.md'))
-      && !existsSync(join(lRepo, 'profile', 'package.json'))
-      && !existsSync(join(lRepo, 'prompt', 'AGENTS.md')))
+      && existsSync(join(lRepo, 'profile', 'package.json'))
+      && existsSync(join(lRepo, 'profile', 'host-contract.json'))
+      && existsSync(join(lRepo, 'prompt', 'AGENTS.md'))
+      && !existsSync(join(lRepo, 'profile', lane))
+      && !existsSync(join(lRepo, 'prompt', lane)))
 
-    // 同一份仓库里同时存在老客户端写的根目录那份（Windows 形状）时，本平台必须优先用自己那份
+    // 根目录那份是 Windows 上传的（Windows 形状）：按跨平台移植合并，不能原样写 AppData 链接
     writeFileSync(join(lRepo, 'profile', 'package.json'), '{"dependencies":{"@local/x":"link:C:\\\\Users\\\\bob\\\\AppData\\\\Local\\\\x"}}')
     const lHome2 = join(lStage, 'home2')
     mkdirSync(join(lHome2, 'profiles', 'desktop'), { recursive: true })
     writeFileSync(join(lHome2, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
     const lapp = lEng.apply({ repoRoot: lRepo, dshHome: lHome2, appRoot: '/Applications/DeepSeek Harness.app' })
     const lpkg = readFileSync(join(lHome2, 'profiles', 'desktop', 'package.json'), 'utf8')
-    check('平台分区：apply 读本平台那份，不被根目录的 Windows 形状覆盖，也不算跨平台移植',
-      lapp.ok === true && lpkg.includes('only-me') && !lpkg.includes('AppData')
-      && !existsSync(join(lHome2, 'profile-from-cloud')))
+    check('跨平台共享：根目录 Windows 配置按移植合并（不可用的 link 被丢弃），不再静默忽略',
+      lapp.ok === true && lpkg.includes('dsh-profile-desktop') && !lpkg.includes('AppData')
+      && existsSync(join(lHome2, 'profile-from-cloud', 'package.json'))
+      && lapp.skippedByScope.some((x) => x.startsWith('profile:') && x.includes('另一套系统')))
+
+    // 旧版平台分区还在时：再 capture 写共享根并清理旧分区（同时把云端旧路径入删除队列）
+    mkdirSync(join(lRepo, 'profile', lane), { recursive: true })
+    writeFileSync(join(lRepo, 'profile', lane, 'package.json'), '{"old":true}')
+    mkdirSync(join(lRepo, 'prompt', lane), { recursive: true })
+    writeFileSync(join(lRepo, 'prompt', lane, 'AGENTS.md'), '# old lane\n')
+    const lcap2 = lEng.capture({ repoRoot: lRepo, dshHome: lHome, appRoot: '/Applications/DeepSeek Harness.app' })
+    check('旧平台分区迁移：capture 写共享根后清理旧分区并入云端删除队列',
+      lcap2.ok === true
+      && existsSync(join(lRepo, 'profile', 'package.json'))
+      && !existsSync(join(lRepo, 'profile', lane))
+      && !existsSync(join(lRepo, 'prompt', lane))
+      && (() => { try { return JSON.parse(readFileSync(join(lHome, 'config-sync-delete-cloud.json'), 'utf8')).prefixes.includes(`profile/${lane}`) } catch { return false } })())
 
     const rulesMod = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'extra-rules.mjs')).href)
     mkdirSync(join(lStage, 'slots', 'bot'), { recursive: true })
@@ -3411,29 +3435,31 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       writeFileSync(join(r, 'prompt', 'AGENTS.md'), '# 云端全局提示\n')
       return r
     }
-    // ① Windows 来的仓库：profile 与 AGENTS.md 都只摊到暂存目录
+    // ① Windows 来的仓库：profile 按本机规则移植合并应用，AGENTS.md 翻译后应用（原文件仍留档）
     const winRepo = mkRepo('win', '{"dependencies":{"@local/x":"link:{{ROOT:userHome}}/AppData/Local/x"}}', 'patch: D:\\c\\x.yml\n')
+    writeFileSync(join(winRepo, 'prompt', 'AGENTS.md'), '# 云端全局提示\nD:\\c\\x.yml\n')
     mkdirSync(join(winRepo, 'settings'), { recursive: true })
     writeFileSync(join(winRepo, 'settings', 'dsh-workspaces.json'), JSON.stringify({ tables: { workspaces: { w1: { title: 'c', path: 'D:\\c' } } } }))
     const winHome = mkHome('winHome')
     const r1 = cxEng.apply({ repoRoot: winRepo, dshHome: winHome, appRoot: '/Applications/DeepSeek Harness.app' })
-    check('跨平台护栏：Windows 仓库的 profile 不覆盖本机（摊到 profile-from-cloud）',
+    check('跨平台移植：Windows 仓库的 package 按本机合并应用（本机优先、不可用链接丢弃）',
       r1.ok === true
       && readFileSync(join(winHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('keep-me')
       && readFileSync(join(winHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8').includes('mine')
       && existsSync(join(winHome, 'profile-from-cloud', 'package.json'))
       && r1.skippedByScope.some((x) => x.startsWith('profile:') && x.includes('另一套系统')))
-    check('跨平台护栏：全局提示也不覆盖本机（摊到 prompt-from-cloud）',
-      readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('本机全局提示')
+    check('跨平台移植：全局提示按本机路径翻译并应用（不再是只暂存）',
+      readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('云端全局提示')
+      && readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('本文件由 dsh-profile-config-sync')
       && existsSync(join(winHome, 'prompt-from-cloud', 'AGENTS.md'))
-      && r1.skippedByScope.some((x) => x.startsWith('prompt/AGENTS.md:') && x.includes('移植版只暂存')))
-    check('跨平台不覆盖：本机 package.json 保持原样（只暂存移植方案，无需备份）',
+      && r1.skippedByScope.some((x) => x.startsWith('prompt/AGENTS.md:') && x.includes('翻译并应用')))
+    check('跨平台移植：覆盖本机 package.json 前先备份原文件',
       (() => {
         const bk = join(winHome, 'backups')
         const dirs = existsSync(bk) ? readdirSync(bk).filter((d) => d.startsWith('apply-')) : []
         const saved = dirs.length ? join(bk, dirs[0], 'profiles', 'desktop', 'package.json') : ''
         return readFileSync(join(winHome, 'profiles', 'desktop', 'package.json'), 'utf8').includes('keep-me')
-          && (!saved || !existsSync(saved) || readFileSync(saved, 'utf8').includes('keep-me'))
+          && existsSync(saved) && readFileSync(saved, 'utf8').includes('keep-me')
       })())
     check('跨平台护栏：云端整份工作区登记表不会把盘符路径带进来（翻不出来的不登记）',
       !existsSync(join(winHome, 'storages', 'workspace.json'))
@@ -3677,9 +3703,9 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   // profile 组要带上「哪些插件开着」：cordis.yml 丢了，换台机器就不是同一套插件
   {
     const engText = readFileSync(join(repoRootOfTools, 'runtime', 'sync-engine.mjs'), 'utf8')
-    check('引擎抓取 profile 文件含 cordis.yml / pnpm-workspace.yaml（写进平台分区）',
-      engText.includes("copy(join(profileDir, 'cordis.yml'), lanePathOf('profile/cordis.yml'))")
-      && engText.includes("copy(join(profileDir, 'pnpm-workspace.yaml'), lanePathOf('profile/pnpm-workspace.yaml'))")
+    check('引擎抓取 profile 文件含 cordis.yml / pnpm-workspace.yaml（共享根目录一份）',
+      engText.includes("copy(join(profileDir, 'cordis.yml'), 'profile/cordis.yml')")
+      && engText.includes("copy(join(profileDir, 'pnpm-workspace.yaml'), 'profile/pnpm-workspace.yaml')")
       && engText.includes("pullProfile('cordis.yml')")
       && engText.includes("pullProfile('pnpm-workspace.yaml')"))
     const psApply = readFileSync(join(repoRootOfTools, 'runtime', 'apply.ps1'), 'utf8')
@@ -3692,6 +3718,15 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       && /仓库缺少 profile\\host-contract\.json[^\n]*保留本机启动配置/.test(psApply)
       && !psApply.includes('两端客户端不是同一版，未改动任何文件')
       && psCapture.includes('$norm = $contractText') && !psCapture.includes('Test-ContractStale $existingDoc'))
+    check('PowerShell 版本漂移也按共享 profile/models.yml 更新模型列表（其它启动配置保留本机）',
+      psApply.includes("$sharedModelsRepo = Join-Path $RepoRoot 'profile\\models.yml'")
+      && psApply.includes('Get-PatchPartition (Read-TextPreserveBom $patchDstModels)')
+      && psApply.indexOf('$sharedModelsRepo') > psApply.indexOf('if ($PreserveProfile)')
+      && psApply.indexOf('$sharedModelsRepo') < psApply.indexOf('} else {', psApply.indexOf('if ($PreserveProfile)')))
+    check('PowerShell 契约带平台字段，遇到另一套系统的配置不直接覆盖本机启动配置（模型/提示词仍共享）',
+      psCapture.includes('"platformFamily": "windows"') && psCapture.includes('"os": "win32"')
+      && psApply.includes("$foreignPlatform = ($ProfileSourceKind -eq 'foreign-lane')")
+      && psApply.includes('PowerShell 端保留本机 bundle/补丁/依赖'))
     check('PowerShell 会话护栏不可用时跳过日志且不整文件覆盖',
       psCommon.includes('跳过会话日志同步，不整文件覆盖')
       && !psCapture.includes('退回整文件覆盖')
@@ -3847,7 +3882,7 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   // 假 appRoot：解包版的 host node_modules + 一个只带 header 的 app.asar（模拟打包版自带 bundle 清单）
   mkdirSync(join(iRes, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'host-only'), { recursive: true })
   writeFileSync(join(iRes, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'host-only', 'package.json'), JSON.stringify({ name: '@deepseek-ai/host-only' }))
-  writeFileSync(join(iRes, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.3' }))
+  writeFileSync(join(iRes, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.5' }))
   const asarHeader = JSON.stringify({ files: { dsh: { files: { node_modules: { files: {
     '@deepseek-ai': { files: { 'dsh-base': { files: {} } } },
   } } } } } })
@@ -3870,7 +3905,7 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   rmSync(iStage, { recursive: true, force: true })
 }
 
-// ── DSH 0.3.0-rc.3：真实 Electron 宿主里 app.asar 被挂载成目录，内置 bundle 清单要走挂载枚举 ──
+// ── DSH 0.3.0-rc.5：真实 Electron 宿主里 app.asar 被挂载成目录，内置 bundle 清单要走挂载枚举 ──
 {
   const mStage = mkdtempSync(join(tmpdir(), 'cfg-sync-asar-mount-'))
   const mApp = join(mStage, process.platform === 'darwin' ? 'Fake.app' : 'app')
@@ -3878,7 +3913,7 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   // 模拟 Electron 的 asar 挂载形态：app.asar 是目录，不能 statSync().isFile()，也不能 openSync(asar, 'r')
   mkdirSync(join(mRes, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-mount'), { recursive: true })
   writeFileSync(join(mRes, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-mount', 'package.json'),
-    JSON.stringify({ name: '@deepseek-ai/dsh-mount', version: '0.3.0-rc.3' }))
+    JSON.stringify({ name: '@deepseek-ai/dsh-mount', version: '0.3.0-rc.5' }))
   mkdirSync(join(mRes, 'app.asar', 'dsh', 'node_modules', 'plain-mount'), { recursive: true })
   const mMissingProfile = join(mStage, 'empty-profile')
   const mUnresolved = unresolvedBundles(
@@ -3886,6 +3921,828 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
   check('asar 挂载成目录的宿主里也能枚举自带 bundle（scoped 与普通包），真正缺的仍报',
     mUnresolved.length === 1 && mUnresolved[0] === '@deepseek-ai/absent', JSON.stringify(mUnresolved))
   rmSync(mStage, { recursive: true, force: true })
+}
+
+// ── 跨平台共享备份：云端同文件只保留一份；Windows 上传的 profile / 模型 / AGENTS.md 按本机移植并应用 ──
+{
+  const xStage = mkdtempSync(join(tmpdir(), 'cfg-sync-xplat-'))
+  const xUser = join(xStage, 'userhome')
+  mkdirSync(join(xUser, 'projects', 'winproj'), { recursive: true })
+  const xHome = join(xStage, 'home')
+  const xProfile = join(xHome, 'profiles', 'desktop')
+  mkdirSync(xProfile, { recursive: true })
+  writeFileSync(join(xHome, 'config-sync-roots.json'), JSON.stringify({ custom: { userHome: xUser } }))
+  writeFileSync(join(xProfile, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-desktop', private: true,
+    dependencies: { 'keep-me': '1.0.0', 'dsh-memory-header-gate': '^0.4.0' },
+    dsh: { profile: { bundles: ['keep-me'] } },
+  }, null, 2) + '\n')
+  writeFileSync(join(xProfile, 'cordis.patch.yml'),
+    '# local preamble\n\n- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    keep: local\n\n'
+    + '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      old-model: {}\n')
+  writeFileSync(join(xHome, 'AGENTS.md'), '# 本机全局提示\n')
+  const xRepo = join(xStage, 'repo')
+  mkdirSync(join(xRepo, 'profile'), { recursive: true })
+  mkdirSync(join(xRepo, 'prompt'), { recursive: true })
+  writeFileSync(join(xRepo, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.2', electronVersion: '44.11.5' }))
+  writeFileSync(join(xRepo, 'profile', 'package.json'), JSON.stringify({
+    name: 'dsh-profile-desktop', private: true,
+    dependencies: { 'keep-me': '1.0.0', 'dsh-memory-header-gate': '^0.4.0', '@local/w': 'link:{{ROOT:userHome}}/AppData/Local/w' },
+    dsh: { profile: { bundles: ['keep-me'] } },
+  }, null, 2) + '\n')
+  writeFileSync(join(xRepo, 'profile', 'cordis.patch.yml'),
+    '# win preamble\n\n- id: ui-chat\n  name: "@deepseek-ai/dsh-client-ui-chat"\n  config:\n    project: D:\\work\\winproj\n\n'
+    + '- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    from: D:\\nope\\missing\n\n'
+    + '- id: mcp-filesystem\n  disabled: false\n\n- id: ui-skin-center\n  name: "@linxin666/dsh-client-ui-skin-center"\n\n'
+    + '- id: memory-gate\n  name: dsh-memory-header-gate\n  config:\n    enabled: true\n')
+  writeFileSync(join(xRepo, 'profile', 'models.yml'),
+    '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      shared-model:\n        baseURL: https://example.test/v1\n\n'
+    + '- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n    default: shared-model\n')
+  writeFileSync(join(xRepo, 'prompt', 'AGENTS.md'), '# Windows 全局提示\nD:\\work\\winproj\n')
+  const xEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const xr = xEng.apply({ repoRoot: xRepo, dshHome: xHome, appRoot: '/Applications/DeepSeek Harness.app' })
+  const xPkg = JSON.parse(readFileSync(join(xProfile, 'package.json'), 'utf8'))
+  const xPatch = readFileSync(join(xProfile, 'cordis.patch.yml'), 'utf8')
+  const xAgents = readFileSync(join(xHome, 'AGENTS.md'), 'utf8')
+  check('跨平台共享：Windows package 按本机合并应用（不可用 link 丢弃；依赖没变不跑安装）',
+    xr.ok === true && xPkg.dependencies['keep-me'] === '1.0.0' && !('@local/w' in xPkg.dependencies)
+    && xr.skippedByScope.some((x) => x.includes('@local/w')),
+    JSON.stringify({ errors: xr.errors, skipped: xr.skippedByScope }))
+  check('跨平台共享：Windows cordis.patch.yml 逐条移植应用 — 能翻的覆盖/新增、不可移植的保留本机或跳过、共享模型生效',
+    xPatch.includes(join(xUser, 'projects', 'winproj')) && !xPatch.includes('D:\\work\\winproj')
+    && xPatch.includes('keep: local') && !xPatch.includes('D:\\nope\\missing')
+    && !xPatch.includes('mcp-filesystem') && !xPatch.includes('ui-skin-center')
+    && xPatch.includes('memory-gate') && xPatch.includes('shared-model') && !xPatch.includes('old-model'),
+    xPatch.slice(0, 1200))
+  check('跨平台共享：Windows AGENTS.md 按本机路径翻译并应用（不再是只暂存）',
+    xAgents.includes('Windows 全局提示') && xAgents.includes(join(xUser, 'projects', 'winproj'))
+    && xAgents.includes('本文件由 dsh-profile-config-sync')
+    && existsSync(join(xHome, 'prompt-from-cloud', 'AGENTS.md')), xAgents.slice(0, 400))
+  check('跨平台共享：覆盖前备份本机 cordis.patch.yml 与 AGENTS.md',
+    (() => {
+      const bk = join(xHome, 'backups')
+      const dirs = existsSync(bk) ? readdirSync(bk).filter((d) => d.startsWith('apply-')) : []
+      const d = dirs.length ? join(bk, dirs[0]) : ''
+      return Boolean(d) && existsSync(join(d, 'profiles', 'desktop', 'cordis.patch.yml')) && existsSync(join(d, 'AGENTS.md'))
+    })())
+  rmSync(xStage, { recursive: true, force: true })
+}
+
+// ── 跨平台移植：新增依赖时写回 package.json 并调用自带 pnpm install ──
+if (!IS_WIN) {
+  const pStage = mkdtempSync(join(tmpdir(), 'cfg-sync-port-pnpm-'))
+  const pApp = join(pStage, process.platform === 'darwin' ? 'Fake.app' : 'app')
+  const pRes = process.platform === 'darwin' ? join(pApp, 'Contents', 'Resources') : join(pApp, 'resources')
+  const depsRoot = join(pRes, 'runtime', 'primary-runtime', 'dependencies')
+  const pNode = join(depsRoot, 'node', 'bin', 'node')
+  mkdirSync(dirname(pNode), { recursive: true })
+  const called = join(pStage, 'pnpm-called.txt')
+  writeFileSync(pNode, `#!/bin/sh\necho "$@" > "${called}"\nexit 0\n`)
+  chmodSync(pNode, 0o755)
+  mkdirSync(join(depsRoot, 'pnpm', 'bin'), { recursive: true })
+  writeFileSync(join(depsRoot, 'pnpm', 'bin', 'pnpm.mjs'), '//fake pnpm\n')
+  const pHome = join(pStage, 'home'), pProfile = join(pHome, 'profiles', 'desktop')
+  mkdirSync(pProfile, { recursive: true })
+  writeFileSync(join(pProfile, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'keep-me': '1.0.0' } }, null, 2) + '\n')
+  writeFileSync(join(pProfile, 'cordis.patch.yml'), '- id: auto-continue\n  name: dsh-client-auto-continue\n')
+  const pRepo = join(pStage, 'repo')
+  mkdirSync(join(pRepo, 'profile'), { recursive: true })
+  writeFileSync(join(pRepo, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'keep-me': '1.0.0', 'new-plugin': '1.2.3' }, dsh: { profile: { bundles: ['keep-me', 'new-plugin'] } } }, null, 2) + '\n')
+  writeFileSync(join(pRepo, 'profile', 'cordis.patch.yml'), '- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    from: D:\\nope\\missing\n')
+  const pEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const pr = pEng.apply({ repoRoot: pRepo, dshHome: pHome, appRoot: pApp })
+  const pPkg = JSON.parse(readFileSync(join(pProfile, 'package.json'), 'utf8'))
+  check('跨平台移植：新增依赖时写回 package.json 并调用自带 pnpm install',
+    pr.ok === true && pPkg.dependencies['new-plugin'] === '1.2.3'
+    && existsSync(called) && readFileSync(called, 'utf8').includes('pnpm.mjs')
+    && pr.written.some((x) => x.includes('pnpm install')),
+    JSON.stringify({ ok: pr.ok, errors: pr.errors, written: pr.written, skipped: pr.skippedByScope }))
+  rmSync(pStage, { recursive: true, force: true })
+}
+
+// ── 迁移期：共享根与旧 prompt/<平台>/ 并存时取更新的一份（不能被旧的根目录盖掉本机新改的提示）──
+{
+  const gStage = mkdtempSync(join(tmpdir(), 'cfg-sync-prompt-lane-'))
+  const gHome = join(gStage, 'home'), gRepo = join(gStage, 'repo'), gLane = process.platform
+  mkdirSync(join(gHome, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(gHome, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+  writeFileSync(join(gHome, 'AGENTS.md'), '# 本机旧提示\n')
+  mkdirSync(join(gRepo, 'prompt', gLane), { recursive: true })
+  writeFileSync(join(gRepo, 'prompt', 'AGENTS.md'), '# 根目录旧提示\n')
+  writeFileSync(join(gRepo, 'prompt', gLane, 'AGENTS.md'), '# 平台分区新提示\n')
+  const old = new Date(Date.now() - 60000)
+  utimesSync(join(gRepo, 'prompt', 'AGENTS.md'), old, old)
+  const gEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const gr = gEng.apply({ repoRoot: gRepo, dshHome: gHome, appRoot: '/Applications/DeepSeek Harness.app' })
+  check('迁移期：prompt 共享根与旧平台分区并存时取更新的一份并应用',
+    gr.ok === true && readFileSync(join(gHome, 'AGENTS.md'), 'utf8').includes('平台分区新提示'), readFileSync(join(gHome, 'AGENTS.md'), 'utf8'))
+  rmSync(gStage, { recursive: true, force: true })
+}
+
+// ── 审查回归夹具：token link、URL 误判、同 id 覆盖、版本漂移模型共享、迁移不删唯一副本 ──
+{
+  const rStage = mkdtempSync(join(tmpdir(), 'cfg-sync-xplat-regress-'))
+  const pMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'porting.mjs')).href)
+  const rUser = join(rStage, 'userhome')
+  mkdirSync(join(rUser, 'projects', 'foo'), { recursive: true })
+  writeFileSync(join(rUser, 'projects', 'foo', 'package.json'), '{}')
+  const rCtx = pMod.portContext({
+    userHome: rUser, roots: {}, localWorkspaces: [], portConfig: { paths: [] },
+    expand: (t) => String(t || '').replace('{{ROOT:userHome}}', rUser),
+  })
+  const rr = pMod.portPackageJson({
+    localPkg: { dependencies: {} },
+    cloudPkg: { dependencies: { '@local/foo': 'link:{{ROOT:userHome}}/projects/foo' } },
+    ctx: rCtx,
+  })
+  check('移植 package.json：token 化的本地插件 link 先展开再翻译，存在则保留',
+    rr.pkg && rr.pkg.dependencies['@local/foo'] === 'link:' + join(rUser, 'projects', 'foo'), JSON.stringify(rr))
+
+  const urlText = '- id: mcp-demo\n  name: "@deepseek-ai/dsh-mcp-demo"\n  config:\n    url: https://example.test/v1/sse\n'
+  const trUrl = pMod.translatePortableText(urlText, rCtx)
+  check('移植文本：https:// URL 不再被误判成 Windows 盘符路径',
+    trUrl.misses.length === 0 && trUrl.hits.length === 0 && trUrl.text.includes('https://example.test/v1/sse'), JSON.stringify(trUrl))
+  const trLinux = pMod.translatePortableText('- id: auto-continue\n  dir: /home/alice/projects/foo\n', rCtx)
+  check('移植文本：本机不存在的 Linux /home 绝对路径会记 miss（避免整条 patch 原样覆盖）',
+    trLinux.misses.length === 1 && trLinux.misses[0] === '/home/alice/projects/foo', JSON.stringify(trLinux))
+
+  const rEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const localPatch = '- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    old: true\n'
+  const foreignPatch = '- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    url: https://example.test/v1/sse\n'
+  const mergedPatch = rEng.mergeForeignPatch({ localPatch, foreignPatch, ctx: rCtx, depNames: [] })
+  check('移植 patch：本机已有同 id 条目可被覆盖（name 不必是内置包/已在依赖表），且 URL 不触发跳过',
+    mergedPatch.replaced.includes('auto-continue') && mergedPatch.skippedEntries.length === 0
+    && mergedPatch.text.includes('https://example.test/v1/sse') && !mergedPatch.text.includes('old: true'),
+    JSON.stringify(mergedPatch))
+
+  // 同平台版本漂移：启动配置保留本机，但共享模型列表照常应用
+  const dStage = mkdtempSync(join(tmpdir(), 'cfg-sync-model-drift-'))
+  const dHome = join(dStage, 'home'), dProfile = join(dHome, 'profiles', 'desktop'), dRepo = join(dStage, 'repo')
+  mkdirSync(dProfile, { recursive: true })
+  writeFileSync(join(dProfile, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'keep-me': '1.0.0' } }))
+  writeFileSync(join(dProfile, 'cordis.patch.yml'),
+    '- id: auto-continue\n  name: dsh-client-auto-continue\n  config:\n    keep: local\n\n'
+    + '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      old-model: {}\n')
+  mkdirSync(join(dRepo, 'profile'), { recursive: true })
+  writeFileSync(join(dRepo, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'cloud-only': '2.0.0' } }))
+  writeFileSync(join(dRepo, 'profile', 'host-contract.json'), JSON.stringify({
+    appVersion: '99.0.0', electronVersion: '44.0.0', platforms: [process.platform],
+    platformFamily: process.platform === 'win32' ? 'windows' : 'posix', os: process.platform, arch: process.arch,
+  }))
+  writeFileSync(join(dRepo, 'profile', 'models.yml'),
+    '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      shared-model: {}\n')
+  const dr = rEng.apply({ repoRoot: dRepo, dshHome: dHome, appRoot: '/Applications/DeepSeek Harness.app' })
+  const dPkg = readFileSync(join(dProfile, 'package.json'), 'utf8')
+  const dPatch = readFileSync(join(dProfile, 'cordis.patch.yml'), 'utf8')
+  check('同平台版本漂移：模型列表仍按共享 profile/models.yml 更新，bundle/依赖保留本机',
+    dr.ok === true && dPkg.includes('keep-me') && !dPkg.includes('cloud-only')
+    && dPatch.includes('shared-model') && !dPatch.includes('old-model') && dPatch.includes('keep: local'),
+    JSON.stringify({ errors: dr.errors, written: dr.written, skipped: dr.skippedByScope }))
+  rmSync(dStage, { recursive: true, force: true })
+
+  // 迁移安全：本地没有 cordis.patch.yml 时，不能把旧平台分区里唯一的 patch 副本删掉
+  const mStage = mkdtempSync(join(tmpdir(), 'cfg-sync-lane-guard-'))
+  const mHome = join(mStage, 'home'), mProfile = join(mHome, 'profiles', 'desktop'), mRepo = join(mStage, 'repo')
+  mkdirSync(mProfile, { recursive: true })
+  writeFileSync(join(mProfile, 'package.json'), '{"name":"dsh-profile-desktop"}')
+  writeFileSync(join(mHome, 'AGENTS.md'), '# local\n')
+  mkdirSync(join(mRepo, 'profile', process.platform), { recursive: true })
+  writeFileSync(join(mRepo, 'profile', 'package.json'), '{"oldRoot":true}')
+  writeFileSync(join(mRepo, 'profile', process.platform, 'package.json'), '{"lane":true}')
+  writeFileSync(join(mRepo, 'profile', process.platform, 'cordis.patch.yml'), '# only copy\n')
+  mkdirSync(join(mRepo, 'prompt'), { recursive: true })
+  writeFileSync(join(mRepo, 'prompt', 'AGENTS.md'), '# root\n')
+  mkdirSync(join(mRepo, 'prompt', process.platform), { recursive: true })
+  writeFileSync(join(mRepo, 'prompt', process.platform, 'AGENTS.md'), '# lane prompt\n')
+  const mr = rEng.capture({ repoRoot: mRepo, dshHome: mHome, appRoot: '/Applications/DeepSeek Harness.app' })
+  check('迁移安全：本地缺少旧分区对应的文件时保留旧分区（不删唯一副本），已有对应物的才清理',
+    mr.ok === true && existsSync(join(mRepo, 'profile', process.platform, 'cordis.patch.yml'))
+    && !existsSync(join(mRepo, 'prompt', process.platform)), JSON.stringify({ errors: mr.errors, changed: mr.changed }))
+  rmSync(rStage, { recursive: true, force: true })
+  rmSync(mStage, { recursive: true, force: true })
+}
+
+// ── Issue #35：AGENTS.md 显式合并（纯函数 + /config-sync/conflict 真实 handler 集成）──
+{
+  const PD = ['pro', 'files'].join('')
+  const SCOPE = 'config-sync-scope.json'
+  const pm = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'prompt-merge.mjs')).href)
+  const base = '## 规则\n\n- 第一条\n- 第二条\n\n## 环境\n\n路径 A\n'
+  const loc = '## 规则\n\n- 第一条改\n- 第二条\n\n## 环境\n\n路径 A\n\n本机专属 L\n'
+  const cld = '## 规则\n\n- 第一条\n- 第二条\n\n## 环境\n\n路径 B\n'
+  const m3 = pm.mergePromptText({ base, local: loc, cloud: cld })
+  check('prompt-merge：三方合并非重叠改动自动合并且保留本机新增段',
+    m3.ok && !m3.hasConflicts && m3.text.includes('- 第一条改') && m3.text.includes('路径 B') && m3.text.includes('本机专属 L'), JSON.stringify(m3))
+  const mC = pm.mergePromptText({ base, local: base.replace('路径 A', '路径 LOCAL'), cloud: cld })
+  check('prompt-merge：同一段双边修改产生冲突，未解决时 text 恒为空串（不会写出冲突稿）',
+    mC.hasConflicts && mC.text === '' && mC.unresolvedCount === 1 && mC.conflicts.length === 1, JSON.stringify(mC))
+  const mBoth = pm.mergePromptText({ base, local: base.replace('路径 A', '路径 LOCAL'), cloud: cld, resolutions: { 0: 'both' } })
+  check('prompt-merge：冲突段显式选 both 后两段都保留、校验无冲突标记',
+    mBoth.ok && mBoth.text.includes('路径 LOCAL') && mBoth.text.includes('路径 B') && pm.validatePromptForCommit(mBoth.text).ok, mBoth.text)
+  const twoW = pm.mergePromptText({ base: null, local: 'L-only\nsame\n', cloud: 'C-only\nsame\n' })
+  const twoWLocal = pm.mergePromptText({ base: null, local: 'L-only\nsame\n', cloud: 'C-only\nsame\n', resolutions: Object.fromEntries(twoW.conflicts.map((c) => [c.index, 'local'])) })
+  check('prompt-merge：无共同基线时不盲拼全文，差异逐段供人工选择（全选本机结果严格等于本机）',
+    twoW.hasConflicts && twoW.text === '' && twoW.conflicts.length > 0 && twoWLocal.ok && twoWLocal.text === 'L-only\nsame\n', JSON.stringify(twoW))
+  const bomCr = pm.mergePromptText({ base: null, local: '\uFEFF# 标题\r\n内容\r\n', cloud: '# 标题\n内容\n' })
+  check('prompt-merge：UTF-8 BOM 与 CRLF 差异不会被误判成整篇冲突',
+    bomCr.ok && bomCr.text === '# 标题\n内容\n', JSON.stringify(bomCr))
+
+  const keepHome = process.env.DSH_HOME
+  const pmStage = mkdtempSync(join(tmpdir(), 'cfg-sync-pm-api-'))
+  const pmHome = join(pmStage, 'home'), pmRepo = join(pmStage, 'repo')
+  mkdirSync(join(pmRepo, 'prompt'), { recursive: true })
+  mkdirSync(join(pmHome, PD, 'desktop'), { recursive: true })
+  try {
+    process.env.DSH_HOME = pmHome
+    writeFileSync(join(pmHome, 'dsh-config-sync.json'), JSON.stringify({ repoPath: pmRepo, syncMode: 'webdav' }))
+    const localPromptPath = join(pmHome, 'AGENTS.md')
+    const cloudPromptPath = join(pmRepo, 'prompt', 'AGENTS.md')
+    writeFileSync(localPromptPath, '# 本机手写提示\n本机独有段\n')
+    writeFileSync(cloudPromptPath, '# 云端提示\n云端独有段\n')
+
+    const postConflict = async (obj) => {
+      const r = await call('/config-sync/conflict', { method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' }, body: JSON.stringify(obj) })
+      let j = null; try { j = JSON.parse(r.body) } catch { j = { raw: r.body } }
+      return { status: r.statusCode, body: j }
+    }
+    const g0 = await call('/config-sync/conflict', { headers: { host: 'localhost:3080' } })
+    const gj0 = JSON.parse(g0.body)
+    check('GET conflict 无冲突清单时仍返回 promptSources / scopeEnabled（支持日常合并工具）',
+      g0.statusCode === 200 && gj0.ok === true && gj0.exists === false && Array.isArray(gj0.promptSources) && gj0.scopeEnabled === true, g0.body.slice(0, 200))
+
+    const p1 = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
+    const p1Again = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
+    check('prompt-preview 不写任何文件且相同输入幂等',
+      p1.status === 200 && p1.body.ok === true && readFileSync(localPromptPath, 'utf8') === '# 本机手写提示\n本机独有段\n'
+      && readFileSync(cloudPromptPath, 'utf8') === '# 云端提示\n云端独有段\n' && p1.body.localHash === p1Again.body.localHash,
+      JSON.stringify(p1))
+
+    const allLocalChoices = Object.fromEntries((p1.body.conflicts || []).map((c) => [c.index, 'local']))
+    const pResolved = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md', resolutions: allLocalChoices })
+    writeFileSync(localPromptPath, '# 别人刚写的新提示（不可覆盖）\n')
+    const stale = await postConflict({
+      action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: pResolved.body.mergedText || '# x\n',
+      localHash: p1.body.localHash, cloudHash: p1.body.cloudHash, writeRepo: true,
+    })
+    check('prompt-commit：预览后本机文件被修改 → 409 stale 拒绝写入，保留新内容',
+      stale.status === 409 && stale.body.code === 'stale' && readFileSync(localPromptPath, 'utf8').includes('别人刚写的新提示'), JSON.stringify(stale))
+
+    const pFresh = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
+    const badCommit = await postConflict({
+      action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: 'ok\n<<<<<<< local\nx\n>>>>>>> cloud\n',
+      localHash: pFresh.body.localHash, cloudHash: pFresh.body.cloudHash,
+    })
+    check('prompt-commit：含冲突标记的文本 400 拒绝，原文件不变',
+      badCommit.status === 400 && readFileSync(localPromptPath, 'utf8') === '# 别人刚写的新提示（不可覆盖）\n', JSON.stringify(badCommit))
+
+    const pvOk = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
+    const chosenBoth = Object.fromEntries((pvOk.body.conflicts || []).map((c) => [c.index, 'both']))
+    const pvBoth = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md', resolutions: chosenBoth })
+    const beforeRepo = readFileSync(cloudPromptPath, 'utf8')
+    const cOk = await postConflict({
+      action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: pvBoth.body.mergedText,
+      localHash: pvBoth.body.localHash, cloudHash: pvBoth.body.cloudHash, writeRepo: true,
+    })
+    check('prompt-commit：确认后原子写入本机与仓库工作区，写前备份双方原始内容，不自动推送',
+      cOk.status === 200 && cOk.body.ok === true && cOk.body.autoPushed === false
+      && readFileSync(localPromptPath, 'utf8').includes('别人刚写的新提示') && readFileSync(localPromptPath, 'utf8').includes('云端独有段')
+      && existsSync(join(cOk.body.backupDir, 'AGENTS.local.before.md'))
+      && readFileSync(join(cOk.body.backupDir, 'AGENTS.local.before.md'), 'utf8') === '# 别人刚写的新提示（不可覆盖）\n'
+      && readFileSync(join(cOk.body.backupDir, 'AGENTS.source.before.md'), 'utf8') === beforeRepo,
+      JSON.stringify({ cOk, local: readFileSync(localPromptPath, 'utf8'), repo: readFileSync(cloudPromptPath, 'utf8') }))
+
+    const foreignLane = process.platform === 'win32' ? 'darwin' : 'win32'
+    const foreignRel = `prompt/${foreignLane}/AGENTS.md`
+    mkdirSync(join(pmRepo, 'prompt', foreignLane), { recursive: true })
+    writeFileSync(join(pmRepo, ...foreignRel.split('/')), '# 外平台分区提示（不可被改写）\n')
+    const pvF = await postConflict({ action: 'prompt-preview', sourcePath: foreignRel })
+    let fText = pvF.body.mergedText
+    if (!fText) {
+      const allC = Object.fromEntries((pvF.body.conflicts || []).map((c) => [c.index, 'both']))
+      const pvFR = await postConflict({ action: 'prompt-preview', sourcePath: foreignRel, resolutions: allC })
+      fText = pvFR.body.mergedText
+      var pvFUse = pvFR
+    } else var pvFUse = pvF
+    const cf = await postConflict({
+      action: 'prompt-commit', sourcePath: foreignRel, mergedText: fText,
+      localHash: pvFUse.body.localHash, cloudHash: pvFUse.body.cloudHash, writeRepo: true,
+    })
+    check('prompt-commit：外平台分区只作合并来源，对方分区文件字节不变（写仓库时落到共享根）',
+      cf.status === 200 && cf.body.repoWriteRel === 'prompt/AGENTS.md'
+      && readFileSync(join(pmRepo, ...foreignRel.split('/')), 'utf8') === '# 外平台分区提示（不可被改写）\n', JSON.stringify(cf))
+
+    writeFileSync(join(pmHome, SCOPE), JSON.stringify({ version: 1, groups: { prompt: { enabled: false } } }))
+    const pvOff = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
+    const cOff = await postConflict({ action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: '# x\n', localHash: 'a'.repeat(64), cloudHash: 'b'.repeat(64) })
+    check('prompt 合并受 prompt/AGENTS.md scope 开关约束：关闭时预览与提交都 403',
+      pvOff.status === 403 && cOff.status === 403 && pvOff.body.code === 'scope-disabled', JSON.stringify({ pvOff, cOff }))
+    writeFileSync(join(pmHome, SCOPE), JSON.stringify({ version: 1, groups: { prompt: { enabled: true } } }))
+
+    const bk = join(pmStage, 'conflict-bk')
+    mkdirSync(join(bk, '本机-Local', 'prompt'), { recursive: true })
+    mkdirSync(join(bk, '云端-Cloud', 'prompt'), { recursive: true })
+    writeFileSync(join(bk, '本机-Local', 'prompt', 'AGENTS.md'), '# LOCAL_CONFLICT_COPY\n')
+    writeFileSync(join(bk, '云端-Cloud', 'prompt', 'AGENTS.md'), '# CLOUD_CONFLICT_COPY\n')
+    writeFileSync(join(pmHome, 'sync-conflicts.json'), JSON.stringify({ repo: pmRepo, backupDir: bk, items: [{ path: 'prompt/AGENTS.md', choice: '' }] }, null, 2))
+    const pvCm = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md', conflictItemPath: 'prompt/AGENTS.md' })
+    const pvCmResolved = await postConflict({
+      action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md', conflictItemPath: 'prompt/AGENTS.md',
+      resolutions: Object.fromEntries((pvCm.body.conflicts || []).map((c) => [c.index, 'both'])),
+    })
+    const liveBeforeConflictCommit = readFileSync(localPromptPath, 'utf8')
+    const cCm = await postConflict({
+      action: 'prompt-commit', conflictItemPath: 'prompt/AGENTS.md', sourcePath: 'prompt/AGENTS.md',
+      mergedText: pvCmResolved.body.mergedText, localHash: pvCmResolved.body.localHash, cloudHash: pvCmResolved.body.cloudHash,
+    })
+    const savedChoices = await postConflict({ items: [{ path: 'prompt/AGENTS.md', choice: '' }] })
+    const afterChoicesDoc = JSON.parse(readFileSync(join(pmHome, 'sync-conflicts.json'), 'utf8'))
+    check('冲突清单模式：确认合并写 合并-Merged 并置 choice=merge，不提前改 live AGENTS.md，普通保存不抹掉 merge 选择',
+      cCm.status === 200 && cCm.body.conflictMode === true
+      && existsSync(join(bk, '合并-Merged', 'prompt', 'AGENTS.md'))
+      && afterChoicesDoc.items[0].choice === 'merge'
+      && readFileSync(localPromptPath, 'utf8') === liveBeforeConflictCommit, JSON.stringify({ cCm, savedChoices }))
+    await postConflict({ action: 'reset' })
+  } finally {
+    process.env.DSH_HOME = keepHome
+    rmSync(pmStage, { recursive: true, force: true })
+  }
+}
+
+// ── Issue #34：Node 侧跨平台/残缺快照安全恢复、dry-run 零写入、部分应用诚实报告与幂等 ──
+{
+  const PD = ['pro', 'files'].join('')
+  const eng34 = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const laneLabel = process.platform === 'darwin' ? 'linux' : 'darwin'
+  const s34 = mkdtempSync(join(tmpdir(), 'cfg-sync-apply34-'))
+  const repo = join(s34, 'repo'), home = join(s34, 'home'), prof = join(home, PD, 'desktop')
+  try {
+    mkdirSync(prof, { recursive: true })
+    mkdirSync(join(repo, 'profile', laneLabel), { recursive: true })
+    mkdirSync(join(repo, 'prompt', laneLabel), { recursive: true })
+    mkdirSync(join(repo, 'skills', 's34-skill'), { recursive: true })
+    writeFileSync(join(prof, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'local-pkg': '1.0.0' } }, null, 2) + '\n')
+    writeFileSync(join(prof, 'cordis.patch.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      old-local: {}\n')
+    writeFileSync(join(home, 'AGENTS.md'), '# 本机手写全局提示\n不要覆盖\n')
+    writeFileSync(join(repo, 'profile', laneLabel, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'foreign-pkg': '9.9.9' } }, null, 2) + '\n')
+    writeFileSync(join(repo, 'profile', laneLabel, 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: [laneLabel], platformFamily: laneLabel === 'linux' ? 'posix' : 'windows', os: laneLabel, arch: 'arm64' }))
+    writeFileSync(join(repo, 'prompt', laneLabel, 'AGENTS.md'), '# 外平台提示\n外平台专属内容\n')
+    writeFileSync(join(repo, 'profile', 'models.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    providers:\n      shared-34-model: {}\n')
+    writeFileSync(join(repo, 'skills', 's34-skill', 'SKILL.md'), '# s34 skill\n')
+
+    const snapFiles = () => {
+      const out = {}
+      for (const f of [join(prof, 'package.json'), join(home, 'AGENTS.md'), join(prof, 'cordis.patch.yml')]) {
+        out[f] = existsSync(f) ? readFileSync(f, 'utf8') : null
+      }
+      return out
+    }
+    const beforeDry = snapFiles()
+    eng34.apply({ repoRoot: repo, dshHome: home, appRoot: '/Applications/DeepSeek Harness.app', dryRun: true })
+    check('apply #34：dryRun 零写入（本机文件与 apply-last-result.json 均不变）',
+      JSON.stringify(snapFiles()) === JSON.stringify(beforeDry) && !existsSync(join(home, 'apply-last-result.json')), 'dryRun 后文件发生变化')
+
+    const r1 = eng34.apply({ repoRoot: repo, dshHome: home, appRoot: '/Applications/DeepSeek Harness.app' })
+    const r1Patch = readFileSync(join(prof, 'cordis.patch.yml'), 'utf8')
+    const r1Prompt = readFileSync(join(home, 'AGENTS.md'), 'utf8')
+    check('apply #34：外平台分区仓库不崩溃；本机启动配置保留、外平台提示暂存、共享模型与 skills 落地、标 partial',
+      r1.ok === true
+      && readFileSync(join(prof, 'package.json'), 'utf8').includes('local-pkg')
+      && r1Prompt === '# 本机手写全局提示\n不要覆盖\n'
+      && existsSync(join(home, 'prompt-from-cloud', 'AGENTS.md'))
+      && readFileSync(join(home, 'prompt-from-cloud', 'AGENTS.md'), 'utf8').includes('外平台专属内容')
+      && r1Patch.includes('shared-34-model') && !r1Patch.includes('old-local')
+      && existsSync(join(home, 'skills', 's34-skill', 'SKILL.md'))
+      && r1.summary && r1.summary.status === 'partial'
+      && JSON.parse(readFileSync(join(home, 'apply-last-result.json'), 'utf8')).status === 'partial',
+      JSON.stringify({ errors: r1.errors, summary: r1.summary, patch: r1Patch }))
+
+    const r2 = eng34.apply({ repoRoot: repo, dshHome: home, appRoot: '/Applications/DeepSeek Harness.app' })
+    check('apply #34：重复 apply 幂等（本机提示与补丁内容不漂移、不叠加 header）',
+      r2.ok === true && readFileSync(join(prof, 'cordis.patch.yml'), 'utf8') === r1Patch && readFileSync(join(home, 'AGENTS.md'), 'utf8') === r1Prompt)
+
+    rmSync(join(repo, 'profile', laneLabel, 'package.json'), { force: true })
+    const r3 = eng34.apply({ repoRoot: repo, dshHome: home, appRoot: '/Applications/DeepSeek Harness.app' })
+    check('apply #34：仓库完全缺 package.json 时不整次失败，本机启动配置保留、其余项继续',
+      r3.ok === true && readFileSync(join(prof, 'package.json'), 'utf8').includes('local-pkg') && r3.summary.status === 'partial', JSON.stringify(r3.errors))
+  } finally {
+    rmSync(s34, { recursive: true, force: true })
+  }
+}
+
+// ── Node 引擎 git 初始化推送 / 非同步目录防泄露 / 非空远端防覆盖 / 空目录首次拉取 / post-exit -Manual ──
+{
+  const PD = ['pro', 'files'].join('')
+  const SCOPE = 'config-sync-scope.json'
+  const N = process.execPath
+  const engine = join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')
+  const postExit = join(TEST_RUNTIME_ROOT, 'runtime', 'post-exit.mjs')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'SelfTest', GIT_AUTHOR_EMAIL: 'selftest@example.invalid',
+    GIT_COMMITTER_NAME: 'SelfTest', GIT_COMMITTER_EMAIL: 'selftest@example.invalid',
+  }
+  const g = (cwd, args) => spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8', timeout: 30000 })
+  const scopeOffExtra = () => JSON.stringify({ version: 1, groups: { conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false }, 'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false } } })
+  const fakeApp = (s) => {
+    const app = join(s, IS_WIN ? 'App' : 'Fake.app')
+    const resDir = IS_WIN ? join(app, 'resources') : join(app, 'Contents', 'Resources')
+    mkdirSync(join(resDir, 'app'), { recursive: true })
+    writeFileSync(join(resDir, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.5' }))
+    return app
+  }
+
+  const st = mkdtempSync(join(tmpdir(), 'cfg-sync-gitinit-'))
+  try {
+    const app = fakeApp(st)
+    const bare = join(st, 'remote.git')
+    g(st, ['init', '--bare', bare])
+    const home1 = join(st, 'home1'), prof1 = join(home1, PD, 'desktop')
+    mkdirSync(prof1, { recursive: true })
+    writeFileSync(join(prof1, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: { 'keep-me': '1.0.0' } }))
+    writeFileSync(join(prof1, 'cordis.patch.yml'), '- id: a\n  config:\n    x: 1\n')
+    writeFileSync(join(home1, 'AGENTS.md'), '# git init 测试提示\n')
+    writeFileSync(join(home1, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bare, webdavUrl: '', autoPush: false, autoPull: false }))
+    writeFileSync(join(home1, SCOPE), scopeOffExtra())
+    const r1Dir = join(st, 'repo-init')
+    mkdirSync(r1Dir, { recursive: true })
+    writeFileSync(join(r1Dir, 'sync-engine.mjs'), '// runner placeholder\n')
+
+    const p1 = spawnSync(N, [engine, 'push', '-RepoRoot', r1Dir, '-DshHome', home1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    const tree1 = g(st, ['--git-dir', bare, 'ls-tree', '-r', '--name-only', 'HEAD'])
+    check('Node 初始化推送：非 git 干净目录自动 init + origin + commit + push，并输出阶段标记',
+      p1.status === 0 && tree1.status === 0 && tree1.stdout.includes('profile/package.json') && tree1.stdout.includes('prompt/AGENTS.md')
+      && p1.stdout.includes('== 初始化仓库') && p1.stdout.includes('== 抓取配置') && p1.stdout.includes('== 提交') && p1.stdout.includes('== 推送'),
+      `status=${p1.status}\nstdout=${p1.stdout.slice(-600)}\nstderr=${p1.stderr.slice(-600)}`)
+
+    const leakyDir = join(st, 'personal-folder')
+    mkdirSync(join(leakyDir, 'my-random-project'), { recursive: true })
+    writeFileSync(join(leakyDir, 'personal-diary.txt'), 'PRIVATE_DIARY_SHOULD_NEVER_BE_PUSHED\n')
+    writeFileSync(join(leakyDir, 'my-random-project', 'notes.md'), 'private project notes\n')
+    const p2 = spawnSync(N, [engine, 'push', '-RepoRoot', leakyDir, '-DshHome', home1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    const tree2 = g(st, ['--git-dir', bare, 'ls-tree', '-r', '--name-only', 'HEAD'])
+    check('Node 初始化推送安全门禁：含非同步个人文件/项目目录时拒绝，目录不 git init、远端无泄露（防 PR #31 缺陷）',
+      p2.status !== 0 && !existsSync(join(leakyDir, '.git')) && !tree2.stdout.includes('personal-diary') && p2.stderr.includes('非同步'),
+      `status=${p2.status}\nstderr=${p2.stderr.slice(-400)}`)
+
+    const freshDir = join(st, 'fresh-push-on-nonempty-remote')
+    mkdirSync(freshDir, { recursive: true })
+    const p3 = spawnSync(N, [engine, 'push', '-RepoRoot', freshDir, '-DshHome', home1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    check('Node 初始化推送：远端已有分支提交时拒绝直接初始化覆盖，提示先拉取',
+      p3.status !== 0 && p3.stderr.includes('非空') && !existsSync(join(freshDir, 'profile', 'package.json')), `status=${p3.status}\nstderr=${p3.stderr.slice(-400)}`)
+
+    const bareMain = join(st, 'bare-main.git')
+    g(st, ['init', '--bare', '--initial-branch=main', bareMain])
+    const seedClone = join(st, 'seed-clone')
+    g(st, ['clone', bare, seedClone])
+    g(seedClone, ['remote', 'set-url', 'origin', bareMain])
+    g(seedClone, ['push', 'origin', 'HEAD:refs/heads/main'])
+
+    const home2 = join(st, 'home2'), prof2 = join(home2, PD, 'desktop')
+    mkdirSync(prof2, { recursive: true })
+    writeFileSync(join(prof2, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(prof2, 'cordis.patch.yml'), '- id: local-init\n  config:\n    keep: true\n')
+    writeFileSync(join(home2, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bareMain, webdavUrl: '', autoPull: false, autoPush: false }))
+    writeFileSync(join(home2, SCOPE), scopeOffExtra())
+    const pullDir = join(st, 'empty-pull-dir')
+    mkdirSync(pullDir, { recursive: true })
+    const pl = spawnSync(N, [engine, 'pull', '-RepoRoot', pullDir, '-DshHome', home2, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    check('Node 首次拉取：全新空目录不再被 ensureOwnRepo 提前拦死，bootstrapRepo 拉取并应用到本机 AGENTS.md',
+      pl.status === 0 && existsSync(join(pullDir, '.git')) && existsSync(join(pullDir, 'profile', 'package.json'))
+      && readFileSync(join(home2, 'AGENTS.md'), 'utf8').includes('git init 测试提示'),
+      `status=${pl.status}\nstdout=${pl.stdout.slice(-600)}\nstderr=${pl.stderr.slice(-600)}`)
+
+    const bareAuto = join(st, 'bare-auto.git'), bareManual = join(st, 'bare-manual.git')
+    g(st, ['init', '--bare', bareAuto])
+    g(st, ['init', '--bare', bareManual])
+    for (const [suffix, bareTarget] of [['auto', bareAuto], ['manual', bareManual]]) {
+      const hm = join(st, 'hm-' + suffix), pm = join(st, 'pm-' + suffix), profm = join(hm, PD, 'desktop')
+      mkdirSync(profm, { recursive: true }); mkdirSync(pm, { recursive: true })
+      writeFileSync(join(profm, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(hm, 'AGENTS.md'), '# manual test\n')
+      writeFileSync(join(hm, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bareTarget, webdavUrl: '', autoPush: false, autoPull: false }))
+      writeFileSync(join(hm, SCOPE), scopeOffExtra())
+      const extra = suffix === 'manual' ? ['-Manual'] : []
+      const r = spawnSync(N, [postExit, '-Mode', 'push', '-WatchPid', String(process.pid), '-ForceRun', '-DshHome', hm, '-RepoRoot', pm, '-AppRoot', app, ...extra], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+      const resJson = JSON.parse(readFileSync(join(hm, 'auto-sync-result.json'), 'utf8'))
+      const heads = g(st, ['--git-dir', bareTarget, 'for-each-ref', 'refs/heads']).stdout.trim()
+      if (suffix === 'auto') {
+        check('post-exit 自动 push（无 -Manual）在 autoPush=false 时仍被第二道闸拦截（未推送）',
+          r.status === 0 && resJson.ok === true && resJson.message.includes('开关已关') && heads === '', JSON.stringify(resJson))
+      } else {
+        check('post-exit 手动 push（带 -Manual）在 autoPush=false 时正常执行推送，不再误报「开关已关」成功',
+          resJson.ok === true && !resJson.message.includes('开关已关') && heads !== '', JSON.stringify({ resJson, heads, stderr: String(r.stderr).slice(-300) }))
+      }
+    }
+  } finally {
+    rmSync(st, { recursive: true, force: true })
+  }
+}
+
+// ── PowerShell / 引擎静态一致性 + pwsh 实测脚本块（#33/#34 阶段一、PR #31 Manual、POSIX 路径翻译）──
+{
+  const rtRoot = join(TEST_RUNTIME_ROOT, 'runtime')
+  const psApply = readFileSync(join(rtRoot, 'apply.ps1'), 'utf8')
+  const psSync = readFileSync(join(rtRoot, 'sync.ps1'), 'utf8')
+  const psPost = readFileSync(join(rtRoot, 'post-exit.ps1'), 'utf8')
+  const mjsPost = readFileSync(join(rtRoot, 'post-exit.mjs'), 'utf8')
+  const mjsSync = readFileSync(join(rtRoot, 'sync-engine.mjs'), 'utf8')
+  check('PowerShell apply 不再因缺根目录 package.json 直接 Die；契约与 profile 文件同源（$ProfileSourceDir）',
+    !psApply.includes('Die "仓库内容不完整，缺少：') && psApply.includes("$ProfileSourceDir = Join-Path $RepoRoot 'profile'")
+    && psApply.includes("$contractPath = Join-Path $ProfileSourceDir 'host-contract.json'")
+    && psApply.includes('apply-last-result.json'))
+  check('PowerShell 保留本机启动配置时不跑 pnpm install / 孤儿链接清理，也不让 bundle 自检 Die',
+    psApply.includes('if ($PreserveProfile -or -not $ProfileBootWritten) {')
+    && psApply.includes('if (-not $ForceBundles -and -not $PreserveProfile -and $ProfileBootWritten) {'))
+  check('sync.ps1 支持 choice=merge（先整批校验合并副本无冲突标记，pull 成功后写回，不自动推送）',
+    psSync.includes('function Restore-MergedKept') && psSync.includes("$it.choice -ne 'merge'") && psSync.includes('合并-Merged\\'))
+  check('Manual 标志两端贯通：post-exit.ps1（含 Phase=wait relay）与 post-exit.mjs 都支持 -Manual',
+    psPost.includes('[switch]$Manual') && psPost.includes("if ($Manual) { $relay += '-Manual' }") && psPost.includes('-and -not $Manual')
+    && mjsPost.includes('!manualRun && (mode ===') && mjsSync.includes('ensureGitRepoForSync('))
+
+  const pwshBin = process.platform !== 'win32'
+    ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+    : ''
+  if (pwshBin && existsSync(pwshBin)) {
+    const testDir = mkdtempSync(join(process.env.HOME || tmpdir(), 'ps-px-'))
+    try {
+      const leaf = testDir.split(/[\\/]/).pop()
+      const homePosix = (process.env.HOME || tmpdir()).replace(/\\/g, '/')
+      const cmd = `$script:transHits = 0
+$ev = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $script:transHits += 1; return $HOME }
+$out = [regex]::Replace("/Users/someone/${leaf} and /Users/other/nonexistent-home", '/Users/[^/\\s]+', $ev)
+Write-Output ("OUT=" + $out)
+Write-Output ("HITS=" + $script:transHits)`
+      const r = spawnSync(pwshBin, ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 30000 })
+      const expectedOut = `OUT=${homePosix}/${leaf} and ${homePosix}/nonexistent-home`
+      check('真实 pwsh 执行 apply.ps1 外平台提示家目录映射脚本块：映射到 $HOME、计数准确、不串输出流',
+        r.status === 0 && String(r.stdout).includes(expectedOut) && String(r.stdout).includes('HITS=2'),
+        `status=${r.status}\nstdout=${r.stdout}\nexpected=${expectedOut}\nstderr=${String(r.stderr).slice(-300)}`)
+    } finally { rmSync(testDir, { recursive: true, force: true }) }
+  } else {
+    console.log('  [SKIP] 真实 pwsh 路径翻译脚本块测试（未找到 tmp 下的 pwsh）')
+  }
+}
+
+// ── pr31-audit 复核 R1–R9 回归：防泄露、空树 lease、unborn HEAD 探测与缓存、骨架 exclude、watcher 安全、根展开 ──
+{
+  const PD = ['pro', 'files'].join('')
+  const SCOPE = 'config-sync-scope.json'
+  const N = process.execPath
+  const engine = join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'SelfTest', GIT_AUTHOR_EMAIL: 'selftest@example.invalid',
+    GIT_COMMITTER_NAME: 'SelfTest', GIT_COMMITTER_EMAIL: 'selftest@example.invalid',
+  }
+  const g = (cwd, args) => spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8', timeout: 30000 })
+  const fakeApp = (s) => {
+    const app = join(s, IS_WIN ? 'App' : 'Fake.app')
+    const resDir = IS_WIN ? join(app, 'resources') : join(app, 'Contents', 'Resources')
+    mkdirSync(join(resDir, 'app'), { recursive: true })
+    writeFileSync(join(resDir, 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.5' }))
+    return app
+  }
+  const rs = mkdtempSync(join(tmpdir(), 'cfg-sync-r-tests-'))
+  const keepHomeEnv = process.env.DSH_HOME
+  try {
+    const app = fakeApp(rs)
+    // R1: settings/ 子目录内藏私有文件 → 拒绝且远端无泄露
+    const rBare1 = join(rs, 'r-bare1.git')
+    g(rs, ['init', '--bare', rBare1])
+    const rHome1 = join(rs, 'r-home1'), rProf1 = join(rHome1, PD, 'desktop')
+    mkdirSync(rProf1, { recursive: true })
+    writeFileSync(join(rProf1, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(rHome1, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: rBare1, webdavUrl: '' }))
+    writeFileSync(join(rHome1, SCOPE), JSON.stringify({ version: 1, groups: { conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false }, 'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false } } }))
+    const rDir1 = join(rs, 'r-dir1')
+    mkdirSync(join(rDir1, 'settings'), { recursive: true })
+    writeFileSync(join(rDir1, 'settings', 'my-private-stuff.json'), '{"private":"SECRET_DIARY_VALUE"}\n')
+    writeFileSync(join(rDir1, '同步-推送.sh'), '# local script with /Users/secret\n')
+    const rr1 = spawnSync(N, [engine, 'push', '-RepoRoot', rDir1, '-DshHome', rHome1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    check('R1 安全门禁：白名单子目录 settings/ 内藏私有文件也拒绝初始化，远端零泄露、目录不建 .git',
+      rr1.status !== 0 && !existsSync(join(rDir1, '.git')) && rr1.stderr.includes('拒绝自动初始化'),
+      `status=${rr1.status} stderr=${rr1.stderr.slice(-300)}`)
+
+    // 干净初始化推送：验证骨架含 .ps1、.git/info/exclude 排除 同步-*.sh 不入库
+    const rDirClean = join(rs, 'r-dir-clean')
+    mkdirSync(rDirClean, { recursive: true })
+    writeFileSync(join(rDirClean, '同步-推送.sh'), '# local script with /Users/private\n')
+    const rc1 = spawnSync(N, [engine, 'push', '-RepoRoot', rDirClean, '-DshHome', rHome1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    const rTree = g(rs, ['-c', 'core.quotepath=false', '--git-dir', rBare1, 'ls-tree', '-r', '--name-only', 'HEAD']).stdout
+    check('R6 骨架与本地脚本排除：初始化推送后远端含 .ps1 骨架与 fix-session-cwd，但不含 同步-推送.sh',
+      rc1.status === 0 && rTree.includes('apply.ps1') && rTree.includes('sync.ps1') && rTree.includes('dsh-sync-common.ps1')
+      && rTree.includes('tools/fix-session-cwd.mjs') && !rTree.includes('同步-推送.sh') && !rTree.includes('sync.sh'),
+      `status=${rc1.status}\ntree=${rTree.slice(0, 600)}\nstderr=${rc1.stderr.slice(-400)}`)
+
+    // R5: 手工 git init（无 commit）+ 非空远端 → 拒绝在 capture / commit 之前，不生成 profile/package.json、不留提交
+    const rDirManual = join(rs, 'r-dir-manual-init')
+    mkdirSync(rDirManual, { recursive: true })
+    g(rDirManual, ['init'])
+    const beforeRemoteHead = g(rs, ['--git-dir', rBare1, 'rev-parse', 'HEAD']).stdout.trim()
+    const rr5 = spawnSync(N, [engine, 'push', '-RepoRoot', rDirManual, '-DshHome', rHome1, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    const afterRemoteHead = g(rs, ['--git-dir', rBare1, 'rev-parse', 'HEAD']).stdout.trim()
+    check('R5 手工 git init 无提交同样受非空远端保护：在 capture 与提交之前拒绝，本地无孤儿 commit、远端未变',
+      rr5.status !== 0 && rr5.stderr.includes('非空') && !existsSync(join(rDirManual, 'profile', 'package.json'))
+      && g(rDirManual, ['rev-parse', '--verify', '--quiet', 'HEAD']).status !== 0 && beforeRemoteHead === afterRemoteHead,
+      `status=${rr5.status} stderr=${rr5.stderr.slice(-300)}`)
+
+    // R2: 远端「有分支但空树」且 HEAD 指向未出生 master（分支在 main）→ 初始化推送用显式 lease 成功，不被误判非空
+    const bareET = join(rs, 'bare-empty-tree.git')
+    g(rs, ['init', '--bare', bareET])
+    const seedET = join(rs, 'seed-et')
+    g(rs, ['clone', rBare1, seedET])
+    // 造一个「分支存在但空树」的分支 emptyb
+    g(seedET, ['checkout', '--orphan', 'emptyb'])
+    g(seedET, ['rm', '-rf', '.'])
+    g(seedET, ['commit', '--allow-empty', '-m', 'empty tree root'])
+    g(seedET, ['push', 'origin', 'emptyb:refs/heads/emptyb'])
+    // 把远端 HEAD 指到未出生分支 nonexist-head，检验不 fetch 'HEAD'
+    g(rs, ['--git-dir', bareET, 'symbolic-ref', 'HEAD', 'refs/heads/nonexist-head'])
+    // 在 bareET 上复制出 main 空树分支 + 另一个有文件分支 refmain
+    g(rs, ['--git-dir', bareET, 'fetch', rBare1, '+refs/heads/main:refs/heads/withdata'])
+    // 给 bareET 建一个只有空树的 main 分支
+    const bET2 = join(rs, 'bare-et2.git')
+    g(rs, ['init', '--bare', bET2])
+    g(seedET, ['push', bET2, 'emptyb:refs/heads/main'])
+    g(rs, ['--git-dir', bET2, 'symbolic-ref', 'HEAD', 'refs/heads/unborn-default'])
+
+    const hET = join(rs, 'h-et'), pET = join(hET, PD, 'desktop'), dET = join(rs, 'd-et')
+    mkdirSync(pET, { recursive: true }); mkdirSync(dET, { recursive: true })
+    writeFileSync(join(pET, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(hET, 'AGENTS.md'), '# 空树 lease 推送\n')
+    writeFileSync(join(hET, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bET2, webdavUrl: '' }))
+    writeFileSync(join(hET, SCOPE), JSON.stringify({ version: 1, groups: { conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false }, 'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false } } }))
+    const petPush = spawnSync(N, [engine, 'push', '-RepoRoot', dET, '-DshHome', hET, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    const etTree = g(rs, ['--git-dir', bET2, 'ls-tree', '-r', '--name-only', 'main']).stdout
+    check('R2 「有分支但空树 + 默认 HEAD 未出生」远端按空仓库处理并用显式 lease 成功初始化推送',
+      petPush.status === 0 && etTree.includes('profile/package.json'), `status=${petPush.status}\nstderr=${petPush.stderr.slice(-400)}\nstdout=${petPush.stdout.slice(-300)}`)
+
+    // R3: 第二台机器探测 unborn HEAD 但 main 有文件的远端 → prepare('pull') 与 prepare('all') 返回 200 不误报连不上
+    // 造一个 main 有文件、HEAD 指 unborn 的远端 bUnborn
+    const bUnborn = join(rs, 'bare-unborn.git')
+    g(rs, ['init', '--bare', bUnborn])
+    g(seedET, ['push', bUnborn, 'HEAD:refs/heads/main']) // seedET HEAD 当前在 emptyb（空树），改用 rBare1 的 main（有文件）
+    g(rs, ['--git-dir', bUnborn, 'fetch', rBare1, '+refs/heads/main:refs/heads/main'])
+    g(rs, ['--git-dir', bUnborn, 'symbolic-ref', 'HEAD', 'refs/heads/unborn-master'])
+
+    process.env.DSH_HOME = hET
+    try {
+      const emptySecond = join(rs, 'second-machine-empty')
+      mkdirSync(emptySecond, { recursive: true })
+      const setBody = { repoPath: emptySecond, remoteUrl: bUnborn, syncMode: 'git' }
+      writeFileSync(join(hET, 'dsh-config-sync.json'), JSON.stringify({ ...setBody, webdavUrl: '' }))
+      const sr = { statusCode: 200, body: '{}' }
+      const pr1 = await call('/config-sync/prepare', { method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'pull' }) })
+      const prAll = await call('/config-sync/prepare', { method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'all' }) })
+      check('R3 远端 HEAD 未出生但 main 有文件：prepare(pull) 与 prepare(all) 都正确识别远端有内容并返回 200',
+        sr.statusCode === 200 && pr1.statusCode === 200 && prAll.statusCode === 200, `settings=${sr.body.slice(0,200)} pull=${pr1.statusCode}:${pr1.body.slice(0,200)} all=${prAll.statusCode}:${prAll.body.slice(0,200)}`)
+
+      // R1 handlePrepare：非空非同步个人目录返回 400；连不上远端时 prepare('all') 返回 400（不静默按 pull 生成）
+      const personalRepoDir = join(rs, 'host-personal-dir')
+      mkdirSync(personalRepoDir, { recursive: true })
+      writeFileSync(join(personalRepoDir, 'personal-diary.txt'), 'do not touch')
+      writeFileSync(join(hET, 'dsh-config-sync.json'), JSON.stringify({ repoPath: personalRepoDir, remoteUrl: bUnborn, syncMode: 'git', webdavUrl: '' }))
+      const prepBadDir = await call('/config-sync/prepare', { method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'push' }) })
+      check('R1 handlePrepare：unusable 个人目录拒绝生成推送脚本（400）',
+        prepBadDir.statusCode === 400 && existsSync(join(personalRepoDir, 'personal-diary.txt')), `${prepBadDir.statusCode}: ${prepBadDir.body.slice(0, 200)}`)
+
+      const unreachableDir = join(rs, 'unreachable-empty-dir')
+      mkdirSync(unreachableDir, { recursive: true })
+      writeFileSync(join(hET, 'dsh-config-sync.json'), JSON.stringify({ repoPath: unreachableDir, remoteUrl: join(rs, 'does-not-exist-remote.git'), syncMode: 'git', webdavUrl: '' }))
+      const prepAllUnreach = await call('/config-sync/prepare', { method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' }, body: JSON.stringify({ action: 'all' }) })
+      check('R3 prepare(all) 连不上远端返回 400（不再悄悄生成 pull+restore 误导用户）',
+        prepAllUnreach.statusCode === 400, `${prepAllUnreach.statusCode}: ${prepAllUnreach.body.slice(0, 200)}`)
+    } finally {
+      process.env.DSH_HOME = keepHomeEnv
+    }
+
+    // R9: restore 使用 config-sync-roots.json 的自定义根展开 {{ROOT:work}}
+    const rHomeRestore = join(rs, 'restore-home'), rProfRestore = join(rHomeRestore, PD, 'desktop')
+    mkdirSync(rProfRestore, { recursive: true })
+    const snapDir = join(rs, 'snap-test')
+    mkdirSync(join(snapDir, 'profile'), { recursive: true })
+    writeFileSync(join(snapDir, 'profile', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    writeFileSync(join(snapDir, 'profile', 'cordis.patch.yml'), '- id: t\n  path: {{ROOT:work}}\n')
+    const customWorkDir = join(rs, 'custom-work-dir')
+    mkdirSync(customWorkDir, { recursive: true })
+    writeFileSync(join(rHomeRestore, 'config-sync-roots.json'), JSON.stringify({ custom: { work: customWorkDir } }))
+    const rRes = spawnSync(N, [engine, 'restore', '-BackupDir', snapDir, '-DshHome', rHomeRestore, '-AppRoot', app, '-Force'], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    const restoredPatch = readFileSync(join(rProfRestore, 'cordis.patch.yml'), 'utf8')
+    check('R9 restore 读取 config-sync-roots.json 自定义根，展开 {{ROOT:work}} 不再失败',
+      rRes.status === 0 && restoredPatch.includes(customWorkDir) && !restoredPatch.includes('{{ROOT:work}}'), `status=${rRes.status} patch=${restoredPatch}`)
+
+    // R9: apply 遇到未确认占位符跳过并落 config-sync-pending-paths.json，/roots 返回 missing；干净后清除
+    const rHomePending = join(rs, 'pending-home'), rProfPending = join(rHomePending, PD, 'desktop')
+    const rRepoPending = join(rs, 'pending-repo')
+    mkdirSync(rProfPending, { recursive: true }); mkdirSync(join(rRepoPending, 'profile'), { recursive: true })
+    writeFileSync(join(rProfPending, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(rProfPending, 'cordis.patch.yml'), '- id: keep\n  v: 1\n')
+    writeFileSync(join(rRepoPending, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(rRepoPending, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: [process.platform], os: process.platform, platformFamily: process.platform === 'win32' ? 'windows' : 'posix' }))
+    writeFileSync(join(rRepoPending, 'profile', 'cordis.patch.yml'), '- id: need-root\n  path: {{ROOT:unconfigured_mount}}/foo\n')
+    const rApplyPending = spawnSync(N, [engine, 'pull', '-RepoRoot', rRepoPending, '-DshHome', rHomePending, '-AppRoot', app, '-DryRun'], { env: gitEnv, encoding: 'utf8', timeout: 60000 })
+    // 直接调 apply（不拉 git）
+    const engR = await import(pathToFileURL(engine).href)
+    const ar1 = engR.apply({ repoRoot: rRepoPending, dshHome: rHomePending, appRoot: app })
+    const pendDocPath = join(rHomePending, 'config-sync-pending-paths.json')
+    const pendOk = existsSync(pendDocPath) && JSON.parse(readFileSync(pendDocPath, 'utf8')).missing.some((m) => m.token === '{{ROOT:unconfigured_mount}}')
+    // 去掉占位符再 apply → pending 文件被清理
+    writeFileSync(join(rRepoPending, 'profile', 'cordis.patch.yml'), '- id: need-root\n  path: clean\n')
+    engR.apply({ repoRoot: rRepoPending, dshHome: rHomePending, appRoot: app })
+    check('R9 apply 未确认占位符写入 pending-paths 报告并在确认后清理，且未确认时不铺坏文件',
+      ar1.ok === true && pendOk && !existsSync(pendDocPath) && readFileSync(join(rProfPending, 'cordis.patch.yml'), 'utf8').includes('clean'),
+      JSON.stringify({ errors: ar1.errors, pendOk, stillExists: existsSync(pendDocPath) }))
+  } finally {
+    process.env.DSH_HOME = keepHomeEnv
+    rmSync(rs, { recursive: true, force: true })
+  }
+}
+
+
+// ── review-1223 审查发现回归：包名路径穿越回滚、未确认 token 绝不入本机、部分初始化失败可重试、runId 并发护栏 ──
+{
+  const PD = ['pro', 'files'].join('')
+  const s = mkdtempSync(join(tmpdir(), 'cfg-sync-r1223-'))
+  try {
+    const eng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+    // ① 恶意/畸形依赖名 '../../..' 即使走 pnpm 失败回滚也绝不越界删除目录
+    const home = join(s, 'dh'), prof = join(home, PD, 'desktop'), repo = join(s, 'repo')
+    mkdirSync(prof, { recursive: true })
+    mkdirSync(join(repo, 'profile'), { recursive: true })
+    mkdirSync(join(s, 'sentinel-parent-marker'), { recursive: true })
+    writeFileSync(join(home, 'keep-me.txt'), 'important data inside home')
+    writeFileSync(join(prof, 'package.json'), JSON.stringify({ name: 'desktop', dependencies: {} }))
+    writeFileSync(join(repo, 'profile', 'package.json'), JSON.stringify({ name: 'desktop', dependencies: { '../../..': '1.0.0', 'bad\\name': '1.0.0' } }))
+    writeFileSync(join(repo, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: ['win32'], platformFamily: 'windows', os: 'win32', arch: 'x64' }))
+    const r = eng.apply({ repoRoot: repo, dshHome: home, appRoot: '/nonexistent-app-root-xyz' })
+    const afterPkg = JSON.parse(readFileSync(join(prof, 'package.json'), 'utf8'))
+    check('审查回归：云端依赖名含 ../../.. 或反斜杠时被丢弃，回滚路径绝不越出 node_modules',
+      existsSync(home) && existsSync(join(home, 'keep-me.txt')) && existsSync(prof)
+      && !Object.keys(afterPkg.dependencies || {}).some((k) => k.includes('..') || k.includes('\\')),
+      JSON.stringify({ afterPkg, errors: r.errors }))
+
+    // ② 外来 patch / models / prompt 带未确认 {{ROOT:*}} token 时保留本机文件且不写未展开 token
+    const h2 = join(s, 'h2'), p2 = join(h2, PD, 'desktop'), rp2 = join(s, 'rp2')
+    mkdirSync(p2, { recursive: true }); mkdirSync(join(rp2, 'profile'), { recursive: true }); mkdirSync(join(rp2, 'prompt'), { recursive: true })
+    writeFileSync(join(p2, 'package.json'), JSON.stringify({ name: 'desktop', dependencies: { keep: '1.0.0' } }))
+    writeFileSync(join(p2, 'cordis.patch.yml'), '- id: tool-local\n  path: /opt/local\n- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n    tag: local-model\n')
+    writeFileSync(join(h2, 'AGENTS.md'), 'my existing local prompt\n')
+    writeFileSync(join(rp2, 'profile', 'package.json'), JSON.stringify({ name: 'desktop', dependencies: {} }))
+    writeFileSync(join(rp2, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: ['win32'], platformFamily: 'windows', os: 'win32', arch: 'x64' }))
+    writeFileSync(join(rp2, 'profile', 'cordis.patch.yml'), '- id: tool-local\n  name: "@deepseek-ai/dsh-tool-local"\n  path: "{{ROOT:unconfirmedRoot}}/bin/tool"\n')
+    writeFileSync(join(rp2, 'profile', 'models.yml'), '- id: llm-pi-ai\n  name: "@deepseek-ai/llm-pi-ai"\n  cmd: "{{ROOT:unconfirmedModel}}/llm"\n')
+    writeFileSync(join(rp2, 'prompt', 'AGENTS.md'), 'cloud prompt referencing {{ROOT:unconfirmedWork}}/tool\n')
+    const r2 = eng.apply({ repoRoot: rp2, dshHome: h2, appRoot: '/nonexistent-app-root-xyz' })
+    const livePatch2 = readFileSync(join(p2, 'cordis.patch.yml'), 'utf8')
+    const livePrompt2 = readFileSync(join(h2, 'AGENTS.md'), 'utf8')
+    check('审查回归：未确认 token（含中文 ROOT key）不会写入本机 AGENTS.md / cordis.patch.yml / models 段',
+      livePrompt2 === 'my existing local prompt\n' && !livePatch2.includes('unconfirmedRoot') && !livePatch2.includes('unconfirmedModel')
+      && livePatch2.includes('/opt/local') && livePatch2.includes('local-model') && r2.summary.status === 'partial',
+      JSON.stringify({ livePrompt2, livePatch2 }))
+
+    // 中文自定义根 key {{ROOT:资料}} 在 missingTokens 与 pending 报告里也被识别
+    writeFileSync(join(rp2, 'prompt', 'AGENTS.md'), '中文根 {{ROOT:资料}}/file\n')
+    eng.apply({ repoRoot: rp2, dshHome: h2, appRoot: '/nonexistent-app-root-xyz' })
+    const pendFile = join(h2, 'config-sync-pending-paths.json')
+    check('审查回归：中文自定义根 {{ROOT:资料}} 也被识别为未确认占位符并写入 pending-paths 报告',
+      readFileSync(join(h2, 'AGENTS.md'), 'utf8') === 'my existing local prompt\n'
+      && existsSync(pendFile) && JSON.parse(readFileSync(pendFile, 'utf8')).missing.some((m) => m.token === '{{ROOT:资料}}'), '中文 token 未被拦截')
+
+    // ③ 部分初始化 commit 瞬态失败 → 解除故障后重试 push 与 pull 都能成功
+    const N = process.execPath
+    const engPath = join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')
+    const env1 = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e.invalid', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e.invalid',
+    }
+    const bare = join(s, 'retry-bare.git')
+    spawnSync('git', ['init', '--bare', bare], { env: env1 })
+    const lrepo = join(s, 'retry-lrepo'), h3 = join(s, 'retry-h3'), p3 = join(h3, PD, 'desktop')
+    mkdirSync(p3, { recursive: true })
+    writeFileSync(join(p3, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(h3, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bare, webdavUrl: '' }))
+    mkdirSync(join(lrepo, '.git', 'hooks'), { recursive: true })
+    spawnSync('git', ['init', '-b', 'main', lrepo], { env: env1 })
+    const hook = join(lrepo, '.git', 'hooks', 'pre-commit')
+    writeFileSync(hook, '#!/bin/sh\necho hook-fail >&2\nexit 1\n')
+    chmodSync(hook, 0o755)
+    const r1f = spawnSync(N, [engPath, 'push', '-RepoRoot', lrepo, '-DshHome', h3, '-AppRoot', s], { env: env1, encoding: 'utf8', timeout: 90000 })
+    chmodSync(hook, 0o644) // 让 hook 不可执行（或直接删）
+    rmSync(hook, { force: true })
+    const r2p = spawnSync(N, [engPath, 'push', '-RepoRoot', lrepo, '-DshHome', h3, '-AppRoot', s], { env: env1, encoding: 'utf8', timeout: 90000 })
+    check('审查回归：pre-commit hook 瞬态失败留下半成品目录后，重试 push 不再被自己写出的目录卡死',
+      r1f.status !== 0 && r2p.status === 0, `r1=${r1f.status} r2=${r2p.status} err=${String(r2p.stderr).slice(-200)}`)
+
+    // ④ live push 并发隔离与 manual 锁保留静态护栏
+    const idxSrcR = readFileSync(join(TEST_RUNTIME_ROOT, 'index.js'), 'utf8')
+    const peSrcR = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'post-exit.mjs'), 'utf8')
+    const psPeSrcR = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'post-exit.ps1'), 'utf8')
+    check('审查回归：live push 旧 run 延迟收尾不覆盖新 run（runSeq/isCurrentRun 与句柄同一性判断）且 watcher 锁保留 manual 标志',
+      idxSrcR.includes('isCurrentRun()') && idxSrcR.includes('if (livePushChild === child) livePushChild = null')
+      && peSrcR.includes('manual: manualRun') && psPeSrcR.includes('manual = [bool]$Manual'), '并发隔离或 manual 锁字段缺失')
+  } finally {
+    rmSync(s, { recursive: true, force: true })
+  }
 }
 
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }

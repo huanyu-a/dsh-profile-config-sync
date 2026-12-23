@@ -36,13 +36,13 @@
 
 面板 → 「本机仓库」填空目录或已有仓库 → 「云端仓库」填远端 → 点「初始化推送」。它依次：
 
-`git init` → 补 `origin` → 把 runtime 的 6 个执行体（`apply.ps1` / `capture.ps1` / `sync.ps1` / `restore.ps1` / `post-exit.ps1` / `dsh-sync-common.ps1`）+ `tools\fix-session-cwd.mjs` 拷进仓库根 → 写 `profile\host-contract.json`（Windows 根契约；Node 引擎写 `profile\<平台>\host-contract.json`，本机客户端版本）→ `capture` 抓配置 → 提交 → `push -u origin main`。
+`git init` → 补 `origin` → 把 runtime 的 6 个执行体（`apply.ps1` / `capture.ps1` / `sync.ps1` / `restore.ps1` / `post-exit.ps1` / `dsh-sync-common.ps1`）+ `tools\fix-session-cwd.mjs` 拷进仓库根 → 写共享根 `profile\host-contract.json`（Windows 与 Node 引擎写同一位置，不再按平台分目录；记录本机客户端版本与平台）→ `capture` 抓配置 → 提交 → `push -u origin main`。
 
 隔离环境首次推送的真实产物（15 个文件、commit `3fa3780`）：
 
 ```
 apply.ps1  capture.ps1  dsh-sync-common.ps1  post-exit.ps1  restore.ps1  sync.ps1  tools/fix-session-cwd.mjs
-profile/package.json  profile/cordis.patch.yml  profile/host-contract.json（Windows 根布局；Node 为 profile/<平台>/...）
+profile/package.json  profile/cordis.patch.yml  profile/host-contract.json（共享根布局，三端同用一份；启动配置含模型条目时还会写出 profile/models.yml）
 settings/dsh-workspaces.json
 workspace/workspace-registry.json  workspace/default-workspace/notes.md
 conversations/session-index.json  conversations/session_projcache/s1.json
@@ -50,9 +50,9 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 
 ### 目标机器 B：首次拉取的检查项
 
-1. 装客户端并**启动一次**（只为生成 `profiles\desktop`，可马上关）。推荐两端同版本；版本不同也能拉，但启动配置会保留本机那份。
+1. 装客户端并**启动一次**（只为生成 `profiles\desktop`，可马上关）。推荐两端同版本：同平台版本不同也能拉，但启动配置会保留本机那份（两端模型列表仍按共享 `profile/models.yml` 更新）；跨平台拉取按本机移植合并（Node 侧）。
 2. 装插件，填「本机仓库」（空目录即可）与「云端仓库」（同一远端）。
-3. 点「拉取」：先列出「本机领先几个提交 / 几项未提交」，确认才动手（同版本会用仓库版本覆盖启动配置；版本不同则保留本机启动配置并继续同步可移植内容）。
+3. 点「拉取」：先列出「本机领先几个提交 / 几项未提交」，确认才动手（同平台同版本会用仓库版本覆盖启动配置；同平台版本不同则保留本机启动配置并继续同步可移植内容；跨平台时 Node 侧按本机移植合并应用启动配置）。
 4. 起来后检查三件事：工作区列表有、点开历史会话能回原工作区、插件页依赖齐全。
 
 首次拉取的真实输出（`pull_rc=0`）：
@@ -67,6 +67,49 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 ```
 
 `-SkipInstall` 跳过 `pnpm install`（隔离/离线必须加）；`-Force` 跳过「检测到 DSH 在运行」的保护（真机请先退出，别用）。
+
+### 云端共享布局与跨平台拉取（未发布）
+
+云端同一个文件只保留一份共享副本，不再按平台分区（`<平台>` 为 `win32` / `darwin` / `linux`）：
+
+| 仓库路径 | 说明 |
+|---|---|
+| `profile/package.json`、`profile/cordis.patch.yml`、`profile/cordis.yml`、`profile/pnpm-workspace.yaml`、`profile/package-lock.json` / `profile/pnpm-lock.yaml` | 启动配置，Windows / macOS / Linux 共用一份；`cordis.patch.yml` 只放机器条目（`ui-cua`、`cua-*` 提供方等） |
+| `profile/models.yml` | 从 `cordis.patch.yml` 拆出的共享模型段（`llm-pi-ai`、`agent-default-model`），整段覆盖（不做并集）；共享区缺失时保留本机模型条目 |
+| `profile/host-contract.json` | 唯一契约，记录写出这份启动配置的宿主版本、平台与平台家族 |
+| `prompt/AGENTS.md` | 全局提示，三端共用一份，Windows↔Mac 双向互拉 |
+| `settings/dsh-workspaces.json`、`settings/dsh-qq-workspaces.json`、`settings/workspace-archives.json` | 带绝对路径的工作区类设置，共享一份，拉取时按本机路径移植合并 |
+
+**旧平台分区兼容与迁移**：旧版按平台分区的 `profile/<平台>/`、`prompt/<平台>/AGENTS.md`、`settings/<平台>/<laned>` 仍可读。与共享根并存时取最后修改时间最新的一份（时间相同偏向共享根）；`profileSnapshot` 选启动配置时同样选最新的一份，契约随选中的那份同源读取。首次 capture 写出共享根布局后删除旧分区，并把云端旧路径加入删除队列，下次推送清理；不会先删后写。
+
+**拉取语义（按来源分类）**：
+
+- 同平台同版本：共享根启动配置直接应用（展开占位符）；`cordis.patch.yml` 的机器条目取共享根、模型条目取共享 `profile/models.yml`。
+- 同平台版本漂移或旧仓库没有可用契约：保留本机启动配置（bundle / 补丁 / 依赖 / lock），仓库启动文件暂存到 `profile-from-cloud/raw/`；模型列表仍按共享 `profile/models.yml` 更新（Node 与 PowerShell 两端都如此）。
+- 跨平台（Node 侧判定：契约平台家族与本机不一致，或非 Windows 机器在共享 `package.json` / `cordis.patch.yml` 里看到 Windows 盘符 / `AppData` 路径）：按本机移植合并**应用**，不再只暂存——即使契约缺失或版本不同，只要判定为外来配置也走这一支。
+  - `package.json` 本机优先合并并补上新增依赖；新增依赖由客户端自带 `pnpm install` 安装，失败回滚 `package.json` 并记错误；本机不存在的 `link:` / `file:` 依赖丢弃并在 `skippedByScope` 说明；
+  - `cordis.patch.yml` 逐条翻译：路径在本机找不到、或本机没装对应插件（非 `@deepseek-ai/*` 且不在依赖里）的条目保留本机同 id 版本或跳过，记入 `skippedByScope`；模型段取共享 `profile/models.yml`（翻译后整段应用）；
+  - `AGENTS.md` 按本机路径翻译后应用，覆盖前备份，翻译后的版本留档 `prompt-from-cloud/AGENTS.md`；含 Windows 路径特征、或共享根提示来自另一套系统时翻译（本机不存在的 POSIX 绝对路径也记 miss），否则原样应用；
+  - 原始启动文件留档 `profile-from-cloud/raw/`，`pnpm-workspace.yaml` / `cordis.yml` 的翻译版留 `profile-from-cloud/`；工作区登记表翻译后按 id 合并（`dsh-workspaces.json` 那份不整份覆盖）。
+- PowerShell（Windows）侧读写共享根并展开占位符，不做逐路径移植合并（跨平台移植合并做在 Node 引擎侧）。
+  - **#34 安全恢复（PowerShell 与 Node 一致的保护边界）**：不再因缺根目录 `profile\package.json` 直接退出；按「共享根 → 本平台旧分区 → 外平台旧分区」解析唯一来源目录 `$ProfileSourceDir`（契约也从同目录读，绝不拼接）。缺 `package.json`、仅有外平台 `profile/darwin`/`profile/linux`、契约损坏或宿主版本不符时保留本机启动配置、暂存到 `profile-from-cloud/raw/`，继续按 scope 恢复提示词 / Skills / 预设等；保留启动配置时不跑 `pnpm install` / 链接清理、不触发 bundle 硬失败；共享 `models.yml` 仍更新模型段（空或残留占位符则保留本机）。两端都写 `apply-last-result.json`（`status: full|partial`）。
+  - **外平台分区提示**：仅当共享根与本平台分区都没有提示时才考虑外平台 `prompt/<os>/AGENTS.md`：翻译后暂存到 `prompt-from-cloud/AGENTS.md`，本机已有手写提示不覆盖（明确报未合并，可在面板合并预览）。共享根 `prompt/AGENTS.md` 按共享规则应用。
+
+### AGENTS.md 显式合并与冲突保护（issue #35，未发布）
+
+- 普通冲突项仍只有「用本机 / 用云端 / 还原」，只有 `AGENTS.md` 有「合并预览」（冲突行按钮 + 「跨端状态」区常驻合并工具卡）。
+- 合并实现 `runtime/prompt-merge.mjs`：有 `baseText` 走 diff3 三方合并，无基线走双边 LCS 差异人工选段（`local` / `cloud` / `both` / `custom`）；冲突未解决时返回 `hasConflicts:true, mergedText:''`（绝不带标记或半截稿落地）。
+- 接口复用 `/config-sync/conflict`（POST `action: 'prompt-preview' | 'prompt-commit'`，仍保持 13 条路由）：提交前核对预览时的 `localHash` / `cloudHash`（不一致 409 `stale`）、校验非空且无冲突标记、`prompt/AGENTS.md` scope 关闭返回 403；先备份双方并校验哈希，严格原子 `rename` 写入（失败回滚，不退回非原子直写）。
+- 冲突清单模式（传 `conflictItemPath`）写 `<backupDir>/合并-Merged/<path>` 并置 `choice='merge'`，由下次「立即拉取」的 `sync.ps1`（`Resolve-ConflictChoices` 先整批校验合并文件再快进、`Restore-MergedKept` 写回）落地；普通保存选择不会抹掉 `'merge'`。日常合并模式写 `~/.dsh/AGENTS.md`（可选写仓库工作区并 `toTokenText` 转回占位符），外平台分区来源绝不改写对方分区文件；两种模式都不自动推送。
+
+### 初始化推送 / 首次拉取安全门禁（Node 引擎，PR #31 议题独立实现）
+
+- `push`（git 模式）在 `capture` 之前调用 `ensureGitRepoForSync`：目录只允许隐藏项、`同步-*` 脚本与已知执行体文件（递归校验 `tools/`，白名单目录夹带文件也拒绝），然后在 `git init` 前用 `ls-remote` + 临时 bare 仓库按真实分支 refspec 数远端分支树文件数。远端有内容（或连不上）直接报错，不留 `.git`、不留孤儿 commit、不写 `profile/package.json`。
+- 远端有分支但分支树全空 → 用远端分支名并以 `--force-with-lease=refs/heads/<b>:<oid>` 显式租约推送；全新远端推送显式 `HEAD:refs/heads/<branch>`。`git push` 失败区分 `non-fast-forward`（提示先拉取）与网络/认证错误。
+- `pull`（git 模式）对空目录先安全 `git init` + 绑 `origin` 再 `bootstrapRepo`（远端默认分支 unborn 时回退 `ls-remote` 的实际分支）。宿主 `remoteFileCount` 同样按显式分支 refspec 取树，推送/改设置清空 `remoteProbeCache`；`prepare` 对 `unusable` 目录和 `all` 连不上远端返回 400。
+- `post-exit.mjs` / `post-exit.ps1` 新增 `-Manual`（`Phase=wait` 中继也转发）：手动「立即推送/拉取」绕过 `autoPush`/`autoPull` 第二道闸，自动 watcher 仍受控。POSIX `spawnWatcher` 等 `'spawn'/'error'` 事件防异步 ENOENT 崩宿主，返回 `child.pid` 并防止杀 `process.pid`。
+- 仓库执行体骨架包含 `.mjs` 依赖与 6 份 `.ps1` + `tools/` 脚本；`.git/info/exclude` 忽略 `/同步-*.sh`、`/同步-*.cmd`，本地生成脚本不进远端。
+- `restore` 用 `readSyncRoots` 展开 `config-sync-roots.json` 自定义根；`apply` 写 `config-sync-pending-paths.json` 与接收机本地 `config-sync-absolute-paths.json`（根外路径清单 `machine` 标为远端来源，仅在仓库不全是本机快照时生成，空则清理）。
 
 ### 最容易踩的五个点
 

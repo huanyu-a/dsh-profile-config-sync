@@ -723,16 +723,46 @@ $proc = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue
 if ($proc -and -not $Force) {
   Die "检测到 DeepSeek Harness 仍在运行（PID: $(($proc.Id) -join ',')）。请完全退出（含托盘）后重新执行，或加 -Force 强制继续。"
 }
-foreach ($p in @("$RepoRoot\profile\package.json", "$RepoRoot\profile\cordis.patch.yml")) {
-  if (-not (Test-Path -LiteralPath $p)) {
-    if (Test-SyncGroupEnabled $Scope 'profile') { Die "仓库内容不完整，缺少：$p" }
-    Warn ("仓库里没有 " + $p + "（本机未勾选同步 profile，按跳过处理）")
+# 快照来源解析（#34）：共享根（新格式）优先 → 本平台旧分区 profile\win32 → 外平台旧分区（darwin/linux）。
+# profile 的机器文件、lock 与契约必须来自同一个 $ProfileSourceDir，绝不拼接不同分区的文件。
+$ProfileSourceDir = Join-Path $RepoRoot 'profile'
+$ProfileSourceKind = 'shared-root'
+$ForeignProfileLane = ''
+if (-not (Test-Path -LiteralPath (Join-Path $ProfileSourceDir 'package.json'))) {
+  $nativeLanePkg = Join-Path $RepoRoot 'profile\win32\package.json'
+  if (Test-Path -LiteralPath $nativeLanePkg) {
+    $ProfileSourceDir = Join-Path $RepoRoot 'profile\win32'
+    $ProfileSourceKind = 'native-lane'
+  } else {
+    $foreignLaneFound = ''
+    foreach ($lane in @('darwin', 'linux')) {
+      $lanePkg = Join-Path $RepoRoot "profile\$lane\package.json"
+      if (Test-Path -LiteralPath $lanePkg) { $foreignLaneFound = $lane; break }
+    }
+    if ($foreignLaneFound) {
+      $ProfileSourceDir = Join-Path $RepoRoot "profile\$foreignLaneFound"
+      $ProfileSourceKind = 'foreign-lane'
+      $ForeignProfileLane = $foreignLaneFound
+    } else {
+      $ProfileSourceKind = 'none'
+    }
   }
 }
+if ($ProfileSourceKind -eq 'none') {
+  if (Test-SyncGroupEnabled $Scope 'profile') {
+    Warn '仓库里没有任何平台的 profile\package.json（共享根与平台分区均无）：保留本机启动配置，继续按勾选恢复提示词 / Skills / 预设等其余内容'
+  } else {
+    Warn '仓库里没有 profile 启动配置（本机也未勾选同步 profile，按跳过处理）'
+  }
+} elseif ($ProfileSourceKind -eq 'foreign-lane') {
+  Warn ("仓库只有另一套系统（$ForeignProfileLane）的平台分区启动配置：不直接铺本机；启动配置保留本机并暂存供审阅，其余可移植内容按勾选继续")
+} elseif ($ProfileSourceKind -eq 'native-lane') {
+  Say '仓库没有共享根 profile\package.json，使用本平台旧分区：profile\win32\'
+}
 $ProfileDir = Join-Path $DshHome ("profiles\" + $ProfileName)
-if (-not (Test-Path -LiteralPath $ProfileDir)) {
-  Warn "目标 profile 不存在：$ProfileDir（本机还没装过 DSH？）"
-  Die "请先在当前电脑安装同版本 DSH 客户端，启动一次让它生成 profile 目录，再跑本脚本。"
+$ProfileDirReady = (Test-Path -LiteralPath $ProfileDir)
+if (-not $ProfileDirReady) {
+  Warn "目标 profile 不存在：$ProfileDir（跳过本机 profile 文件写入，其余可移植内容照常恢复；如需铺 profile 请先启动一次客户端生成 profile 目录）"
 }
 
 # 需要跨机一致的插件设置 / 工作流：仓库路径 → 本机路径
@@ -744,12 +774,14 @@ $settingsMap = Get-SyncSettingsMap $DshHome $ProfileName
 # 版本不同说明我们不能证明那份 bundle 清单、补丁和 lockfile 对当前宿主安全；
 # 这时保留本机启动配置（bundle/补丁/模型/依赖），继续同步 skills、提示、预设等可移植内容。
 # 绝不按包名删几个实验性 bundle 就当作兼容 —— 旧补丁、pnpm lock 和宿主内置服务仍可能不匹配。
-$contractPath = Join-Path $RepoRoot 'profile\host-contract.json'
+$contractPath = Join-Path $ProfileSourceDir 'host-contract.json'
 $hostAppVersion = Get-HostAppVersion $AppRoot
 $contractVersion = $null
+$contractOs = ''
+$contractFamily = ''
 # 三种「没有可用契约」的原因要分开说，否则面板/日志会把「老格式」误报成「仓库缺文件」——
 # 同一句措辞描述两种情形，用户会以为仓库坏了。
-$contractState = 'missing'   # missing | legacy | ok
+$contractState = 'missing'   # missing | legacy | broken | ok
 if (Test-Path -LiteralPath $contractPath) {
   try {
     $contractDoc = Get-Content -LiteralPath $contractPath -Raw -Encoding utf8 | ConvertFrom-Json
@@ -758,15 +790,31 @@ if (Test-Path -LiteralPath $contractPath) {
     # 不能拿来判「两端是否同版本」，否则一次工具链错位就永久拦住所有拉取。
     if (($cNames -contains 'electronVersion') -or ($cNames -contains 'platforms')) {
       $contractVersion = [string]$contractDoc.appVersion
+      $contractOs = [string]$contractDoc.os
+      $contractFamily = [string]$contractDoc.platformFamily
       $contractState = if ($contractVersion) { 'ok' } else { 'missing' }
     } else {
       $contractState = 'legacy'
     }
-  } catch { $contractState = 'legacy' }
+  } catch { $contractState = 'broken' }
 }
 $versionDrift = $false
-$PreserveProfile = $false
-if (-not $hostAppVersion) {
+$PreserveProfile = ($ProfileSourceKind -eq 'none' -or $ProfileSourceKind -eq 'foreign-lane' -or -not $ProfileDirReady)
+$foreignPlatform = ($ProfileSourceKind -eq 'foreign-lane')
+$ProfileBootWritten = $false
+$PromptStagedOnly = $false
+if ($contractState -eq 'ok') {
+  if (($contractFamily -and $contractFamily -ne 'windows') -or ($contractOs -and ($contractOs -ne 'win32' -and $contractOs -ne 'windows'))) { $foreignPlatform = $true }
+}
+if ($ProfileSourceKind -eq 'none' -or -not $ProfileDirReady) {
+  $PreserveProfile = $true
+} elseif ($foreignPlatform -or ($contractState -eq 'ok' -and $contractFamily -and $contractFamily -ne 'windows')) {
+  $PreserveProfile = $true
+  Warn "仓库启动配置来自另一套系统（来源 $ProfileSourceKind，os=$contractOs，platformFamily=$contractFamily）：PowerShell 端保留本机 bundle/补丁/依赖并暂存仓库启动文件供审阅；共享模型列表与提示词按共享规则处理"
+} elseif ($contractState -eq 'broken') {
+  $PreserveProfile = $true
+  Warn '仓库 host-contract.json 损坏（JSON 解析失败）：保留本机启动配置，继续同步其余可移植内容'
+} elseif (-not $hostAppVersion) {
   Warn "读不到客户端 app 版本（$AppRoot\resources\app\package.json 与 resources\app.asar 都没读到）——保留本机启动配置"
   $PreserveProfile = $true
 } elseif ($contractState -eq 'legacy') {
@@ -779,7 +827,7 @@ if (-not $hostAppVersion) {
   $versionDrift = $true
   $PreserveProfile = $true
   Warn "宿主版本不一致：本机 app = $hostAppVersion，仓库契约 = $contractVersion"
-  Warn "将保留本机的 bundle 清单、补丁、模型与依赖；skills / 提示 / 预设等仍按勾选同步"
+  Warn "将保留本机的 bundle 清单、补丁与依赖（模型列表仍按共享 profile\models.yml 更新）；skills / 提示 / 预设等仍按勾选同步"
   if ($AllowVersionDrift) {
     Warn "-AllowVersionDrift 已失效：不再允许跨版本覆盖启动配置（无法保证旧补丁/依赖可被新宿主加载）"
   }
@@ -852,18 +900,37 @@ if ($PreserveProfile) {
   $stage = Join-Path $DshHome 'profile-from-cloud\raw'
   $rawCount = 0
   foreach ($f in @('package.json', 'cordis.patch.yml', 'cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
-    $src = Join-Path $RepoRoot "profile\$f"
+    $src = Join-Path $ProfileSourceDir $f
     if (-not (Test-Path -LiteralPath $src)) { continue }
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     Copy-Item -LiteralPath $src -Destination (Join-Path $stage $f) -Force
     $rawCount++
   }
-  Warn ("已保留本机启动配置（bundle / cordis 补丁 / 模型 / 依赖原地不动）；仓库中 {0} 个原始文件暂存到 {1}" -f $rawCount, $stage)
+  Warn ("已保留本机启动配置（bundle / cordis 补丁 / 依赖原地不动；模型列表按共享 profile\models.yml 更新）；仓库中 {0} 个原始文件暂存到 {1}" -f $rawCount, $stage)
+  # 模型列表跨平台同用一份：即使宿主版本不同保留了本机启动配置，也只替换共享模型段；
+  # 机器条目 / bundle / 依赖 / lock 仍按本机那份不动。
+  $sharedModelsRepo = Join-Path $RepoRoot 'profile\models.yml'
+  if (-not (Test-Path -LiteralPath $sharedModelsRepo)) { $sharedModelsRepo = Join-Path $ProfileSourceDir 'models.yml' }
+  $patchDstModels = Join-Path $ProfileDir 'cordis.patch.yml'
+  if ((Test-Path -LiteralPath $sharedModelsRepo) -and $ProfileDirReady -and (Test-Path -LiteralPath $patchDstModels)) {
+    $localPatchParts = Get-PatchPartition (Read-TextPreserveBom $patchDstModels)
+    $sharedModelsRaw = Expand-AllTokens (Read-TextPreserveBom $sharedModelsRepo) $appRootFwd
+    if ((@(Get-MissingTokens $sharedModelsRaw)).Count -gt 0) {
+      Warn "跳过共享模型段更新：profile\models.yml 仍有未展开的占位符，保留本机模型条目"
+    } else {
+      # 共享模型段为空（旧仓库或损坏）时保留本机模型条目，别把本机模型清空
+      if (-not $sharedModelsRaw.Trim()) { $sharedModelsRaw = Get-SharedPatchText $localPatchParts.Shared }
+      $modelsMerged = Join-PatchText $localPatchParts.Preamble $localPatchParts.Machine $sharedModelsRaw
+      if ($modelsMerged -ne (Read-TextPreserveBom $patchDstModels)) { Write-TextPreserveBom $patchDstModels $modelsMerged }
+      Ok "已按共享 profile\models.yml 更新模型列表（其它启动配置保留本机）"
+    }
+  }
 } else {
 # cordis.patch.yml：机器条目取仓库那份，模型条目取共享区 profile\models.yml（整份覆盖，不做并集）。
 # 与 Node 侧 apply 同语义。共享区缺失时保留本机模型条目，别把本机模型清空。
-$patchRepo = Join-Path $RepoRoot 'profile\cordis.patch.yml'
+$patchRepo = Join-Path $ProfileSourceDir 'cordis.patch.yml'
 $sharedRepo = Join-Path $RepoRoot 'profile\models.yml'
+if (-not (Test-Path -LiteralPath $sharedRepo)) { $sharedRepo = Join-Path $ProfileSourceDir 'models.yml' }
 $patchDst = Join-Path $ProfileDir 'cordis.patch.yml'
 if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)) {
   $machineRaw = ''
@@ -874,15 +941,16 @@ if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)
   if (Test-Path -LiteralPath $sharedRepo) { $sharedRaw = Expand-AllTokens (Read-TextPreserveBom $sharedRepo) $appRootFwd }
   if (-not $sharedRaw.Trim()) { $sharedRaw = Get-SharedPatchText $part.Shared }
   $merged = Join-PatchText $part.Preamble $part.Machine $sharedRaw
-  if ($merged -match '\{\{[A-Za-z_]+(:[A-Za-z0-9_.\-]+)?\}\}') {
-    Die "展开占位符失败：cordis.patch.yml 里仍有未展开的占位符（-AppRoot=$AppRoot）"
+  if ((@(Get-MissingTokens $merged)).Count -gt 0) {
+    Warn "跳过 cordis.patch.yml 写入：展开后仍有未确认的占位符，保留本机补丁"
+  } else {
+    if ($merged -ne (Read-TextPreserveBom $patchDst)) { Write-TextPreserveBom $patchDst $merged }
+    Ok "已写入 cordis.patch.yml（模型段按共享区覆盖）"
   }
-  Write-TextPreserveBom $patchDst $merged
-  Ok "已写入 cordis.patch.yml（模型段按共享区覆盖）"
 }
 foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
-  $src = Join-Path $RepoRoot "profile\$f"
-  if (-not (Test-Path -LiteralPath $src)) { Warn "仓库里没有 profile\$f，跳过"; continue }
+  $src = Join-Path $ProfileSourceDir $f
+  if (-not (Test-Path -LiteralPath $src)) { Warn "来源分区里没有 profile\$f，保留本机现状"; continue }
   # 必须读→替换→写。直接 Copy-Item 会把仓库里的 {{APP_ROOT}} 或别的机器的盘符原样带过来，
   # 进而让 pnpm-lock.yaml 与 package.json 对不上，--frozen-lockfile 必挂。
   $raw = Expand-AllTokens (Read-TextPreserveBom $src) $appRootFwd
@@ -890,20 +958,28 @@ foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
   # 也会让 pnpm-lock.yaml 的 specifier 与 package.json 对不上。宁可在这里停，也不要把坏文件铺下去。
   # 任何占位符残留都算失败：只检查 APP_ROOT/WORKSPACE_HOME 会放过 {{DSH_HOME}} / {{ROOT:*}}，
   # 那两个漏进本机后，工具路径就是字面量占位符（实测 cordis.patch.yml 的 pwsh7.cmd 这条）。
-  if ($raw -match '\{\{[A-Za-z_]+(:[A-Za-z0-9_.\-]+)?\}\}') {
-    Die "展开占位符失败：$f 里仍有未展开的占位符（-AppRoot=$AppRoot）"
+  if ((@(Get-MissingTokens $raw)).Count -gt 0) {
+    Warn "跳过 $f 写入：展开后仍有未确认的占位符（保留本机现状）"
+    continue
   }
-  Write-TextPreserveBom (Join-Path $ProfileDir $f) $raw
+  $dstOther = Join-Path $ProfileDir $f
+  if ($raw -ne (Read-TextPreserveBom $dstOther)) { Write-TextPreserveBom $dstOther $raw }
 }
 Ok "已写入 cordis.yml / pnpm-workspace.yaml / pnpm-lock.yaml（路径指向 $appRootFwd）"
 
-$pkgRaw = Expand-AllTokens (Read-TextPreserveBom (Join-Path $RepoRoot 'profile\package.json')) $appRootFwd
-
-
+$pkgRepoPath = Join-Path $ProfileSourceDir 'package.json'
+$pkgRaw = ''
+if (-not (Test-Path -LiteralPath $pkgRepoPath)) {
+  Warn "来源分区没有 package.json，保留本机 package.json（部分应用）"
+} else {
+  $pkgCandidate = Expand-AllTokens (Read-TextPreserveBom $pkgRepoPath) $appRootFwd
+  try { $null = ($pkgCandidate | ConvertFrom-Json -ErrorAction Stop); $pkgRaw = $pkgCandidate }
+  catch { Warn "仓库 package.json 不是合法 JSON（$($_.Exception.Message)），保留本机 package.json，继续其余可移植内容" }
+}
+if ($pkgRaw) {
 # 实验性 bundle 门控：@deepseek-ai/dsh-experimental-* 由宿主自带、按 app 版本强绑定，不满足就不写进本机
 $bundlesInRepo = @()
-try { $bundlesInRepo = @(($pkgRaw | ConvertFrom-Json).dsh.profile.bundles) }
-catch { Die "仓库 profile\package.json 不是合法 JSON：$($_.Exception.Message)" }
+$bundlesInRepo = @(($pkgRaw | ConvertFrom-Json).dsh.profile.bundles)
 
 $dropped = @()
 foreach ($b in $bundlesInRepo) {
@@ -975,8 +1051,19 @@ foreach ($dirName in $localPluginMap.Keys) {
   # 仓库里的 link 可能带占位符（capture 会把 userHome 下的本地插件写成 {{ROOT:userHome}}/…）：
   # 写回前必须展开，否则本机 pnpm install 会去装一个字面量 {{ROOT:userHome}} 的路径。
   $pkgRaw = Expand-TokenText $pkgRaw (Get-SyncRoots $DshHome $AppRoot $WorkspaceHome)
-Write-TextPreserveBom (Join-Path $ProfileDir 'package.json') $pkgRaw
-Ok "已写入 package.json（link 路径指向 $appRootFwd）"
+$canWritePkg = $true
+$pkgMissTokens = @(Get-MissingTokens $pkgRaw)
+if ($pkgMissTokens.Count -gt 0) {
+  $canWritePkg = $false
+  Warn ("package.json 含未确认的占位符路径（" + ($pkgMissTokens -join '、') + "），已保留本机 package.json（部分应用）；请在面板「本机路径」确认后再拉取")
+}
+if ($canWritePkg) {
+  $dstPkgPath = Join-Path $ProfileDir 'package.json'
+  if ($pkgRaw -ne (Read-TextPreserveBom $dstPkgPath)) { Write-TextPreserveBom $dstPkgPath $pkgRaw }
+  $ProfileBootWritten = $true
+  Ok "已写入 package.json（link 路径指向 $appRootFwd）"
+}
+}
 }
 } else { Warn '跳过（未勾选同步）：profile 配置（package.json / lock / cordis 保持本机现状）' }
 
@@ -985,17 +1072,60 @@ if (Test-SyncGroupEnabled $Scope 'prompt') {
 foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
   if (-not (Test-SyncItemEnabled $Scope 'prompt' $f)) { continue }
   $src = Join-Path $RepoRoot "prompt\$f"
-  if (Test-Path -LiteralPath $src) {
-    $rawPrompt = [IO.File]::ReadAllText($src)
+  $promptMode = 'shared'
+  if (-not (Test-Path -LiteralPath $src) -and $f -eq 'AGENTS.md') {
+    $nativePrompt = Join-Path $RepoRoot 'prompt\win32\AGENTS.md'
+    if (Test-Path -LiteralPath $nativePrompt) { $src = $nativePrompt; $promptMode = 'native-lane' } else {
+      $foreignPromptSrc = ''
+      $foreignPromptLane = ''
+      foreach ($lane in @('darwin', 'linux')) {
+        $cand = Join-Path $RepoRoot "prompt\$lane\AGENTS.md"
+        if (Test-Path -LiteralPath $cand) { $foreignPromptSrc = $cand; $foreignPromptLane = $lane; break }
+      }
+      if ($foreignPromptSrc) { $src = $foreignPromptSrc; $promptMode = 'foreign-lane' }
+      else { $src = '' }
+    }
+  }
+  if ($src -and (Test-Path -LiteralPath $src)) {
+    $rawPrompt = [IO.File]::ReadAllText($src).TrimStart([char]0xFEFF)
     $promptRoots = Get-SyncRoots $DshHome $AppRoot $WorkspaceHome
     $expandedPrompt = Expand-TokenText $rawPrompt $promptRoots
     $missingPrompt = @(Get-MissingTokens $expandedPrompt)
     if ($missingPrompt.Count -gt 0) {
-      # 本机还没确认那个根：写进去就是 {{WORKSPACE_HOME}} 字面量，宁可保留本机现状
       Warn ("跳过 $f：需要先确认路径 " + ($missingPrompt -join '、') + "（在面板「本机路径」卡里填好再拉取）")
+    } elseif ($promptMode -eq 'foreign-lane') {
+      $script:transHits = 0
+      $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $script:transHits += 1; return $HOME }
+      # macOS 用户家目录前缀 /Users/<name> → Windows 本机 $HOME（与 porting.mjs 对 C:\Users 的处理同理）
+      $translated = [regex]::Replace($expandedPrompt, '/Users/[^/\s"''`，。；）)】]+', $evaluator)
+      $missCount = ([regex]::Matches($translated, '(?<![A-Za-z0-9:])/Users/[^/\s]+/')).Count
+      $header = "<!-- 本文件由 dsh-profile-config-sync 从另一套系统移植：路径已按本机可验证情况改写（翻译 $transHits 处，未命中 $missCount 处保持原样） -->`n"
+      $stagedText = $header + $translated
+      $stageDir = Join-Path $DshHome 'prompt-from-cloud'
+      New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+      $stagePrompt = Join-Path $stageDir 'AGENTS.md'
+      Write-TextPreserveBom $stagePrompt $stagedText
+      $dstAgents = Join-Path $DshHome $f
+      $liveText = ''
+      if (Test-Path -LiteralPath $dstAgents) { try { $liveText = Read-TextPreserveBom $dstAgents } catch { $liveText = '' } }
+      $liveIsOurs = ($liveText -match '本文件由 dsh-profile-config-sync 从另一套系统')
+      if ([string]::IsNullOrWhiteSpace($liveText) -or $liveIsOurs) {
+        if ($liveText -ne $stagedText) { Write-TextPreserveBom $dstAgents $stagedText }
+        Ok "本机无手写提示（或为上次导入副本）：已落地翻译后的外平台提示（暂存副本：$stagePrompt）"
+      } else {
+        $PromptStagedOnly = $true
+        Warn ("外平台提示（prompt\{0}\AGENTS.md）已翻译并暂存到 {1}，本机手写 AGENTS.md 未覆盖；两份提示尚未合并，可在面板「提示词合并」中预览合并" -f $foreignPromptLane, $stagePrompt)
+      }
     } else {
-      Write-TextPreserveBom (Join-Path $DshHome $f) $expandedPrompt
-      Ok "已写入 $f"
+      $dstPrompt = Join-Path $DshHome $f
+      $beforePrompt = ''
+      if (Test-Path -LiteralPath $dstPrompt) { try { $beforePrompt = Read-TextPreserveBom $dstPrompt } catch { $beforePrompt = '' } }
+      if ($beforePrompt -eq $expandedPrompt -or $beforePrompt -eq ([string][char]0xFEFF + $expandedPrompt)) {
+        Say "  =  $f（内容一致，未重复写入）"
+      } else {
+        Write-TextPreserveBom $dstPrompt $expandedPrompt
+        Ok "已写入 $f"
+      }
     }
   }
 }
@@ -1342,7 +1472,7 @@ function Get-ArchivePluginVersion([string]$archPath, [string]$dirName) {
 }
 
 # ---------- 8. 就位本地插件（link: 依赖） ----------
-if (Test-SyncGroupEnabled $Scope 'local-plugins') {
+if ($ProfileBootWritten -and (Test-SyncGroupEnabled $Scope 'local-plugins')) {
 $needExtract = @()
 
 # 新增：预先扫描本机已部署的插件基础名，避免同一插件的不同历史版本号重复报「没装」。
@@ -1456,7 +1586,9 @@ if ($needExtract.Count -gt 0) {
 } else { Warn '跳过（未勾选同步）：本地源码插件包（local-plugins）' }
 
 # ---------- 9. pnpm install ----------
-if ($SkipInstall) {
+if ($PreserveProfile -or -not $ProfileBootWritten) {
+  Warn "已保留本机启动配置（未覆盖 package.json / lock），跳过 pnpm install（本机依赖环境不动）"
+} elseif ($SkipInstall) {
   Warn "已指定 -SkipInstall，跳过依赖安装。插件需要手动处理后再启动。"
 } else {
   $nodeExe = Join-Path $AppRoot 'resources\runtime\primary-runtime\dependencies\node\bin\node.exe'
@@ -1522,7 +1654,7 @@ Repair-PrimaryRuntimeLink $AppRoot $DshHome
 #   ① 是链接（Junction / SymbolicLink）
 #   ② 所有 Target 都不存在
 #   ③ 不在 package.json 的 dependencies 里
-if (Test-SyncGroupEnabled $Scope 'profile') {
+if (-not $PreserveProfile -and $ProfileBootWritten -and (Test-SyncGroupEnabled $Scope 'profile')) {
   $nmDir = Join-Path $ProfileDir 'node_modules'
   if (Test-Path -LiteralPath $nmDir) {
     $depNames = @()
@@ -1589,9 +1721,10 @@ if (Test-SyncGroupEnabled $Scope 'profile') {
 # ---------- 10. 自检 ----------
 Say ""
 Say "== 自检 =="
-$deps = (Get-Content -LiteralPath (Join-Path $ProfileDir 'package.json') -Raw -Encoding utf8 | ConvertFrom-Json).dependencies
+$deps = $null
+try { if (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json')) { $deps = (Get-Content -LiteralPath (Join-Path $ProfileDir 'package.json') -Raw -Encoding utf8 | ConvertFrom-Json).dependencies } } catch { $deps = $null }
 $missing = @()
-foreach ($name in $deps.PSObject.Properties.Name) {
+foreach ($name in @($deps.PSObject.Properties.Name)) {
   # 包名里的 / 要换成 \ 才是真实的 node_modules 路径（@scope/name → @scope\name）
   $probe = Join-Path $ProfileDir ("node_modules\" + ($name -replace '/', '\'))
   if (-not (Test-Path -LiteralPath $probe)) { $missing += $name }
@@ -1640,14 +1773,34 @@ if ($unresolved.Count -eq 0) {
   foreach ($ub in $unresolved) {
     Add-SyncNotice -Kind 'plugin-missing' -Path $ub -Reason ('bundle 在本机解析不到：插件没装好（pnpm install 没成功，或仓库里没有这个插件的归档）。装好后重新拉取一次；若它是宿主绑定的实验性 bundle，删掉本机 profile\package.json 里那一行。')
   }
-  if (-not $ForceBundles) {
+  if (-not $ForceBundles -and -not $PreserveProfile -and $ProfileBootWritten) {
     Die ("已停止，先别启动。处理：①若上面「缺少插件」不为空，说明 pnpm install 没成功；" +
          "②若是宿主绑定的实验性 bundle，直接删掉本机 profile\package.json 里那一行；" +
          "③确认无误后可加 -ForceBundles 跳过本检查（启动仍有崩溃风险）。")
   }
   Warn "已加 -ForceBundles，跳过该检查（启动仍可能崩溃）"
 }
-Ok "Skill 目录：$((Get-ChildItem -LiteralPath $skillsDst -Directory -Force -ErrorAction SilentlyContinue | Measure-Object).Count) 个"
+$skillsDirCheck = if ($skillsDst) { $skillsDst } else { Join-Path $DshHome 'skills' }
+Ok "Skill 目录：$((Get-ChildItem -LiteralPath $skillsDirCheck -Directory -Force -ErrorAction SilentlyContinue | Measure-Object).Count) 个"
+# 恢复结果分级摘要（#34）：区分「全部应用」与「部分应用」，并落一份 JSON 供面板/日志读取
+$ApplyPartialReasons = @()
+if ($PreserveProfile -or -not $ProfileBootWritten) { $ApplyPartialReasons += "启动配置保留本机（来源 $ProfileSourceKind）" }
+if ($PromptStagedOnly) { $ApplyPartialReasons += '外平台提示词已暂存待审阅（未覆盖本机手写提示）' }
+$applyStatus = if ($ApplyPartialReasons.Count -gt 0) { 'partial' } else { 'full' }
+$applySummary = [ordered]@{
+  ok = $true
+  status = $applyStatus
+  statusText = if ($applyStatus -eq 'full') { '全部应用（已勾选组）' } else { ('部分应用：' + ($ApplyPartialReasons -join '；')) }
+  preserveProfile = [bool]$PreserveProfile
+  profileBootWritten = [bool]$ProfileBootWritten
+  profileSourceKind = $ProfileSourceKind
+  promptStagedOnly = [bool]$PromptStagedOnly
+  backupDir = $BackupDir
+  at = (Get-Date).ToString('o')
+}
+$summaryJson = ((($applySummary | ConvertTo-Json -Depth 4) -replace "`r`n", "`n") + "`n")
+try { [IO.File]::WriteAllText((Join-Path $DshHome 'apply-last-result.json'), $summaryJson, (New-Object Text.UTF8Encoding($false, $false))) } catch { Warn ('写 apply-last-result.json 失败：' + $_.Exception.Message) }
+if ($applyStatus -eq 'full') { Ok $applySummary.statusText } else { Warn $applySummary.statusText }
 Say ""
 Say "下一步：完全启动 DSH（不是重启窗口，要确认进程全部退出后再开）。"
 if ($hostAppVersion) { Say ("版本：本机 app = {0}（仓库契约 {1}）" -f $hostAppVersion, $(if ($contractVersion) { $contractVersion } else { if ($contractState -eq 'legacy') { '老格式，已忽略' } else { '无' } })) }

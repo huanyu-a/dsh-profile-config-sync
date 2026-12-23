@@ -661,8 +661,8 @@ window.__ModuleLoader__.load({
       const compatText = (() => {
         if (!contract) {
           return M(
-            '仓库还没有可用契约（旧仓库）：保留本机启动配置，只同步可移植内容',
-            'No usable repo contract (legacy repo): this machine\'s boot profile is kept; only portable content syncs',
+            '仓库还没有可用契约（旧仓库）：同平台保留本机启动配置；另一套系统的配置按本机路径移植合并',
+            'No usable repo contract (legacy repo): same-platform pulls keep this machine\'s boot profile; another OS\'s config is ported and merged for this machine',
           )
         }
         if (compat.level === 'block') {
@@ -673,14 +673,14 @@ window.__ModuleLoader__.load({
         }
         if (compat.level === 'warn') {
           return M(
-            `版本漂移（本机 ${local.dshVersion || '?'} ≠ 契约 ${contract.appVersion || '?'}）：保留本机启动配置，其余可移植内容继续同步`,
-            `Version drift (local ${local.dshVersion || '?'} ≠ contract ${contract.appVersion || '?'}): this machine's boot profile is kept; portable content still syncs`,
+            `版本漂移（本机 ${local.dshVersion || '?'} ≠ 契约 ${contract.appVersion || '?'}）：同平台保留本机启动配置；跨平台按本机移植合并；共享模型列表照常同步`,
+            `Version drift (local ${local.dshVersion || '?'} ≠ contract ${contract.appVersion || '?'}): same-platform pulls keep this machine's boot profile; cross-platform config is ported and merged for this machine; the shared model list still syncs`,
           )
         }
         if (compat.crossPlatform) {
           return M(
-            `跨端同步：这份配置来自 ${contract ? contract.os : '另一台机器'}，拉取会按本机路径展开（首次建议重启一次）`,
-            `Cross-platform: this config came from ${contract ? contract.os : 'another machine'}; pull expands it to local paths (restart once afterwards)`,
+            `跨端同步：这份配置来自 ${contract ? contract.os : '另一台机器'}，拉取会按本机路径移植合并（首次建议重启一次）`,
+            `Cross-platform: this config came from ${contract ? contract.os : 'another machine'}; pull ports and merges it for this machine (restart once afterwards)`,
           )
         }
         return M('本机与仓库契约一致', 'Local matches the repo contract')
@@ -1637,6 +1637,209 @@ window.__ModuleLoader__.load({
      *   用本机 = 先让云端版本落地，再把本机那份写回工作区，下次推送带上
      * 没冲突时这张卡不出现（不占版面）。
      */
+    /**
+     * AGENTS.md 显式合并框（issue #35）：预览 → 逐段解决冲突 → 可编辑确认 → 原子写入。
+     * 两种用法：
+     *   - 日常合并（不传 conflictItemPath）：合并 ~/.dsh/AGENTS.md 与所选仓库提示来源，确认后直接写本机；
+     *   - 冲突行合并（传 conflictItemPath）：合并冲突项两侧备份，写入「合并-Merged」副本并把清单选择置为「合并」。
+     */
+    function PromptMergeBox(props) {
+      const [src, setSrc] = react.useState(props.sourcePath || 'prompt/AGENTS.md')
+      const [sources, setSources] = react.useState([])
+      const [preview, setPreview] = react.useState(null)
+      const [resolutions, setResolutions] = react.useState({})
+      const [editText, setEditText] = react.useState('')
+      const [writeRepo, setWriteRepo] = react.useState(true)
+      const [busy, setBusy] = react.useState(false)
+      const [err, setErr] = react.useState('')
+      const [msg, setMsg] = react.useState('')
+
+      react.useEffect(() => { setSrc(props.sourcePath || 'prompt/AGENTS.md') }, [props.sourcePath, props.conflictItemPath])
+      react.useEffect(() => {
+        callConflict().then((r) => { if (Array.isArray(r.promptSources)) setSources(r.promptSources) }).catch(() => {})
+      }, [])
+
+      const runPreview = async (resMap) => {
+        setBusy(true); setErr(''); setMsg('')
+        try {
+          const payload = { action: 'prompt-preview', sourcePath: src, resolutions: resMap || {} }
+          if (props.conflictItemPath) payload.conflictItemPath = props.conflictItemPath
+          const r = await callConflict(payload)
+          setPreview(r)
+          const norm = {}
+          for (const c of (r.conflicts || [])) {
+            if (c.choice) norm[c.index] = c.choice
+          }
+          setResolutions(norm)
+          if (!r.hasConflicts) setEditText(r.mergedText || '')
+          else setEditText('')
+        } catch (e) {
+          setErr(String((e && e.message) || e))
+          setPreview(null)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const chooseConflict = (idx, val) => {
+        const next = { ...resolutions, [idx]: val }
+        setResolutions(next)
+        runPreview(next)
+      }
+
+      const runCommit = async () => {
+        setBusy(true); setErr(''); setMsg('')
+        try {
+          const payload = {
+            action: 'prompt-commit',
+            sourcePath: src,
+            mergedText: editText,
+            localHash: preview.localHash,
+            cloudHash: preview.cloudHash,
+            writeRepo,
+          }
+          if (props.conflictItemPath) payload.conflictItemPath = props.conflictItemPath
+          const r = await callConflict(payload)
+          setPreview(null)
+          setResolutions({})
+          setEditText('')
+          setMsg(props.conflictItemPath
+            ? M('已写入合并结果并设为该项「合并」选择：点下方「立即拉取」落地（不会自动推送）。', 'Merged copy saved and marked as Merge. Click "Pull now" to apply (nothing is auto-pushed).')
+            : M(`合并已应用：${(r.written || []).join('、')}。备份目录：${r.backupDir}（未自动推送）`, `Merge applied (${(r.written || []).join(', ')}). Backup: ${r.backupDir}. Nothing auto-pushed.`))
+          if (typeof props.onCommitted === 'function') props.onCommitted(r)
+        } catch (e) {
+          setErr(String((e && e.message) || e))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const boxPre = (title, text) => h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 } },
+        h('div', { style: S.hint }, title),
+        h('pre', {
+          style: {
+            margin: 0, padding: '6px 8px', maxHeight: '130px', overflow: 'auto',
+            fontSize: '11px', lineHeight: '16px', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+            fontFamily: 'Consolas, ui-monospace, monospace',
+            border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '6px',
+            background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-secondary)',
+          },
+        }, text || M('（空）', '(empty)')),
+      )
+
+      const selectableSources = sources.filter((s) => s.exists || s.rel === src)
+      const choiceLabel = (c) => (c === 'local' ? M('本机', 'Local') : c === 'cloud' ? M('云端', 'Cloud') : c === 'both' ? M('两边保留', 'Both') : '')
+
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '4px' } },
+        !props.conflictItemPath
+          ? h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: S.hint }, M('云端提示来源：', 'Cloud prompt source:')),
+            h('select', {
+              value: src,
+              disabled: busy,
+              onChange: (e) => { setSrc(e.target.value); setPreview(null); setErr(''); setMsg('') },
+              style: { fontSize: '12px', padding: '3px 6px', borderRadius: '6px', border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)' },
+            }, (selectableSources.length ? selectableSources : [{ rel: 'prompt/AGENTS.md', exists: true }]).map((s) => h('option', { key: s.rel, value: s.rel }, `${s.rel}${s.exists ? '' : '（仓库暂无）'}`))),
+          )
+          : null,
+        h('div', { style: S.footnote },
+          M(
+            '只在你点「确认合并」后才写入；预览不写任何文件。没有可信共同基线时按双边差异逐段让你选择，不会把两份全文直接拼起来。',
+            'Nothing is written until you click Confirm. Without a trusted base, each differing block is reviewed by you instead of blindly concatenating the files.',
+          )),
+        h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+          h('button', { type: 'button', style: S.btn, disabled: busy, onClick: () => runPreview(null) }, busy ? M('处理中…', 'Working…') : (preview ? M('重新预览', 'Preview again') : M('生成合并预览', 'Preview merge'))),
+          preview && preview.hasConflicts
+            ? h('span', { style: { ...S.footnote, color: 'var(--dsw-alias-state-warn-primary)' } },
+              M(`还有 ${preview.unresolvedCount} 个差异段未选边（解决后才能确认）`, `${preview.unresolvedCount} block(s) unresolved (resolve before confirming)`))
+            : null,
+        ),
+        preview
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('div', { style: S.footnote },
+              M(
+                `${preview.mode === 'three-way' ? '三方合并（有共同基线）' : '双边差异审阅（无共同基线）'} · 本机 ${preview.stats.localLines} 行 / 云端 ${preview.stats.cloudLines} 行 · 差异段 ${preview.stats.conflictGroups} 个`,
+                `${preview.mode === 'three-way' ? '3-way merge' : '2-way review'} · local ${preview.stats.localLines} lines / cloud ${preview.stats.cloudLines} lines · ${preview.stats.conflictGroups} diff block(s)`,
+              )),
+            h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
+              boxPre(M('本机（对比用，已展开占位符）', 'Local'), preview.localText),
+              boxPre(M('云端来源（已展开占位符）', 'Cloud source'), preview.cloudText),
+            ),
+            (preview.conflicts || []).map((c) => h('div', {
+              key: `${src}-${c.index}-${c.choice || 'open'}`,
+              style: { border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '6px', padding: '6px', display: 'flex', flexDirection: 'column', gap: '4px' },
+            },
+              h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600 } }, M(`差异段 ${c.index + 1}`, `Diff block ${c.index + 1}`)),
+                ['local', 'cloud', 'both'].map((val) => {
+                  const current = resolutions[c.index] || c.choice || ''
+                  return h('button', {
+                    key: val, type: 'button', disabled: busy,
+                    style: current === val ? S.btnPrimary : S.btn,
+                    onClick: () => chooseConflict(c.index, val),
+                  }, choiceLabel(val))
+                }),
+                c.choice ? h('span', { style: { ...S.footnote, color: 'var(--dsw-alias-state-success-primary)' } }, M(`已选：${choiceLabel(c.choice)}`, `Chosen: ${choiceLabel(c.choice)}`)) : null,
+              ),
+              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
+                boxPre(M('本机差异段', 'Local block'), c.localLines.join('\n')),
+                boxPre(M('云端差异段', 'Cloud block'), c.cloudLines.join('\n')),
+              ),
+            )),
+            !preview.hasConflicts
+              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                h('div', { style: S.hint }, M('合并结果（可继续手动微调，不含冲突标记才会允许写入）：', 'Merged result (editable; must not contain conflict markers):')),
+                h('textarea', {
+                  value: editText,
+                  disabled: busy,
+                  onChange: (e) => setEditText(e.target.value),
+                  rows: Math.min(18, Math.max(7, editText.split('\n').length + 1)),
+                  style: {
+                    width: '100%', boxSizing: 'border-box', padding: '8px', fontSize: '12px', lineHeight: '17px',
+                    fontFamily: 'Consolas, ui-monospace, monospace', borderRadius: '6px',
+                    border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-primary)',
+                  },
+                }),
+                !props.conflictItemPath
+                  ? h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
+                    h('input', { type: 'checkbox', checked: writeRepo, onChange: (e) => setWriteRepo(e.target.checked) }),
+                    M('同时更新本机仓库工作区的提示词文件（转回占位符；不自动推送到云端；外平台来源改写到共享根）', 'Also update the local repo working copy (tokenized back; never auto-pushed; foreign lane sources write to shared root)'))
+                  : h('div', { style: S.footnote },
+                    M('确认后写入冲突清单的「合并」选项，下次点「立即拉取」时由同步脚本落地（不会自动推送）。', 'Confirm marks this item as Merge; it is applied by the next Pull (never auto-pushed).')),
+                h('div', null,
+                  h('button', {
+                    type: 'button',
+                    style: S.btnPrimary,
+                    disabled: busy || !editText.trim(),
+                    onClick: runCommit,
+                  }, busy ? M('写入中…', 'Writing…') : (props.conflictItemPath ? M('确认合并（写入清单选择）', 'Confirm merge (save choice)') : M('确认合并并应用', 'Confirm & apply merge')))),
+              )
+              : null,
+          )
+          : null,
+        err ? h('div', { style: { ...S.footnote, color: 'var(--dsw-alias-state-error-primary)' } }, M(`操作失败：${err}`, `Failed: ${err}`)) : null,
+        msg ? h('div', { style: { ...S.footnote, color: 'var(--dsw-alias-state-success-primary)' } }, msg) : null,
+      )
+    }
+
+    /** 「跨端状态」区里的常驻入口卡：没冲突时也能显式预览合并 Mac / Windows / 本机的 AGENTS.md。 */
+    function PromptMergeCard(props) {
+      const [open, setOpen] = react.useState(false)
+      return h('div', { style: S.card },
+        h('div', { style: S.cardHead },
+          h('div', { style: S.cardTitle }, M('AGENTS.md 提示词合并（跨平台）', 'Merge AGENTS.md (cross-platform)')),
+          h('div', { style: { flex: 1 } }, null),
+          h('button', { type: 'button', style: S.btn, onClick: () => setOpen((v) => !v) }, open ? M('收起', 'Hide') : M('展开合并工具', 'Open merge tool')),
+        ),
+        h('div', { style: S.hint },
+          M(
+            '日常同步按共享的 prompt/AGENTS.md 覆盖并先备份；想手动挑选 Mac 与 Windows 各自段落后合成一份时，在这里预览合并。全程需你确认，不会自动推送。',
+            'Normal sync applies the shared prompt/AGENTS.md with backups. Use this tool when you want to review and merge sections from macOS and Windows into one prompt. Nothing is written without your confirmation and nothing is auto-pushed.',
+          )),
+        open ? h(PromptMergeBox, { sourcePath: 'prompt/AGENTS.md', onCommitted: props.onSaved }) : null,
+      )
+    }
+
     function ConflictCard(props) {
       const [state, setState] = react.useState(null)
       const [open, setOpen] = react.useState({})
@@ -1645,6 +1848,7 @@ window.__ModuleLoader__.load({
       const [msg, setMsg] = react.useState('')
       // 「放弃清单」的二次确认态：一次点击就删掉整份清单与已做的逐项选择，太容易被误触
       const [armDiscard, setArmDiscard] = react.useState(false)
+      const [mergeOpen, setMergeOpen] = react.useState({})
 
       const load = async () => {
         setBusy(true); setErr('')
@@ -1747,6 +1951,13 @@ window.__ModuleLoader__.load({
                 )),
             ),
             h('div', { style: { display: 'flex', gap: '4px', flexShrink: 0 } },
+              !it.binary && /(^|\/)AGENTS\.md$/i.test(it.path)
+                ? h('button', {
+                  type: 'button',
+                  style: it.choice === 'merge' ? S.btnPrimary : S.btn,
+                  onClick: (e) => { e.stopPropagation(); setMergeOpen({ ...mergeOpen, [it.path]: !mergeOpen[it.path] }) },
+                }, it.choice === 'merge' ? M('已选合并 · 重开', 'Merge set · reopen') : M('合并预览', 'Merge…'))
+                : null,
               h('button', {
                 type: 'button',
                 style: it.choice === 'local' ? S.btnPrimary : S.btn,
@@ -1759,6 +1970,18 @@ window.__ModuleLoader__.load({
               }, M('用云端', 'Use cloud')),
             ),
           ),
+          mergeOpen[it.path]
+            ? h('div', { style: { marginLeft: '18px', marginTop: '6px' } },
+              h(PromptMergeBox, {
+                sourcePath: it.path,
+                conflictItemPath: it.path,
+                onCommitted: () => {
+                  setState({ ...state, items: items.map((x) => (x.path === it.path ? { ...x, choice: 'merge' } : x)) })
+                  if (typeof props.onSaved === 'function') props.onSaved()
+                },
+              }),
+            )
+            : null,
           expanded
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginLeft: '18px', marginTop: '6px' } },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
@@ -1826,8 +2049,8 @@ window.__ModuleLoader__.load({
         msg ? h('div', { style: { ...S.footnote, color: 'var(--dsw-alias-state-success-primary)' } }, msg) : null,
         h('div', { style: S.footnote },
           M(
-            '保存后点「立即拉取」：脚本按选择先移走被挡的文件、快进到云端，再把「用本机」的写回。清单与备份都留在本机。',
-            'After saving, click "Pull now": the script clears the blocked files, fast-forwards, then writes back the local ones. The list and backup stay on this machine.',
+            '保存后点「立即拉取」：脚本按选择先移走被挡的文件、快进到云端，再把「用本机」或「合并」的结果写回。清单与备份都留在本机。',
+            'After saving, click "Pull now": the script clears the blocked files, fast-forwards, then writes back local or merged results. The list and backup stay on this machine.',
           )),
       )
     }
@@ -3479,6 +3702,7 @@ window.__ModuleLoader__.load({
       const cloudCard = data ? h(CloudTargetCard, { data, onSaved: refresh }) : null
       const autoCard = data ? h(AutoCard, { data, onSaved: refresh }) : null
       const platformCard = h(PlatformCard, { data })
+      const promptMergeCard = h(PromptMergeCard, { onSaved: refresh })
       // 「还原备份」自己拿 status 里的 backup 段（快照列表），改动后让父层 refresh 重新读
       const restoreCard = data ? h(RestoreCard, { data, onSaved: refresh }) : null
       // 「同步内容」卡自己拉 /config-sync/scope，不依赖 status（status 读的是仓库与本机，跟勾选无关）
@@ -3616,7 +3840,7 @@ window.__ModuleLoader__.load({
             : null,
           Section(M('本机路径', 'Local paths'), M('每台机器确认一次即可：仓库里用占位符，落地时按这里展开', 'Confirm once per machine: the repo stores placeholders, expanded with these paths'), [rootsCard], 'roots'),
           Section(M('同步目标', 'Sync targets'), M('本机仓库、同步方式（Git / WebDAV）与云端目标统一在这里设置', 'Local repo, sync transport (Git / WebDAV), and cloud target settings'), [repoCard, cloudCard].filter(Boolean), 'targets'),
-          Section(M('跨端状态', 'Cross-platform'), M('本机平台、仓库契约来自哪个平台与已登记机器', 'Local platform, which platform the contract came from, and registered machines'), [platformCard].filter(Boolean), 'platform'),
+          Section(M('跨端状态', 'Cross-platform'), M('本机平台、仓库契约来自哪个平台与已登记机器', 'Local platform, which platform the contract came from, and registered machines'), [platformCard, promptMergeCard].filter(Boolean), 'platform'),
           Section(M('自动化与插件更新', 'Automation & plugin update'), M('退出后自动做什么、插件自己怎么升级', 'What runs automatically after exit, and how the plugin upgrades'), [autoCard, updCard].filter(Boolean), 'automation'),
           Section(M('退出后执行', 'After exit'), M('生成脚本 → 退出客户端后跑一遍', 'Generate the script → it runs after the client quits'), [actionCard], 'actions'),
           Section(M('还原备份', 'Restore backup'), M('点快照 → 确认差异 → 排队还原（退出客户端后执行）', 'Pick a snapshot → confirm the diff → queued restore (runs after the client quits)'), [restoreCard].filter(Boolean), 'restore'),

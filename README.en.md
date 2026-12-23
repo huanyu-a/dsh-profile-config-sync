@@ -27,7 +27,7 @@ Based on [QcWyGm/dsh-config-sync-plugin](https://github.com/QcWyGm/dsh-config-sy
 - **Two transports**: Git remotes (SSH / HTTPS — GitHub, Gitee, GitLab, self-hosted Gitea/Forgejo) and **WebDAV**, sharing one repository layout, switchable at any time.
 - **Four actions, one-click scripts**: push, pull, restore (a snapshot or a git commit) and init-push, each generated as a double-clickable `.cmd` (Windows) or `.sh` (macOS/Linux).
 - **Runs after the client quits**: nothing is copied while the app is running; actions can queue for the next launch, and auto-sync can relaunch the client itself.
-- **No forked repository across platforms**: PowerShell on Windows, the Node engine on macOS/Linux, one shared repo; machine identity lives in `machines/`.
+- **No forked repository across platforms**: PowerShell on Windows, the Node engine on macOS/Linux, one shared repository with a single shared snapshot (no platform lanes); machine identity lives in `machines/`.
 - **Backs up before overwriting**: files about to be replaced or deleted go to `~/.dsh/backups/` first, so a wrong restore can itself be rolled back.
 - **Panel health check**: local / cloud badges (cloud re-checked every two minutes), version contract, bundle, dependencies, backup snapshots, last sync, and a to-do list with jump links.
 - **Safety boundaries**: browser profiles and credential stores are blocked at three independent layers (capture, upload, engine); three per-file size tiers (>100 MB skipped at capture, ≥95 MB dropped before commit, 50–95 MB warn only); both sides of a conflict are kept; path-traversal guards.
@@ -48,7 +48,9 @@ Package name **`dsh-profile-config-sync`** (the npm package `dsh-config-sync` is
 | Plugin market | Search “Config Backup & Sync” in the client's plugin market — `market-index.json` registers `source.type: npm`, so the online registry version is what gets installed |
 | Offline tgz | `pnpm add ./dsh-profile-config-sync-<version>.tgz` |
 
-**Release status**: the current documented baseline is `v0.9.1` (issue #30 scoped-package fix, packaged-host bundle check and DSH 0.3.0-rc.3 compatibility; see `package.json`); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
+**Release status**: the current documented baseline is `v0.9.1` (issue #30 scoped-package fix, packaged-host bundle check and DSH 0.3.0-rc.3 compatibility; see `package.json`); the unreleased working tree now targets and is verified live on DSH 0.3.0-rc.5 and fixes issues #33/#34/#35 (see below); the npm package publishes alongside (`npm i dsh-profile-config-sync`). Verify npm dist-tags and GitHub Releases before announcing a new release.
+
+> **Unreleased (in progress)**: the branch work described below — one shared snapshot plus port-time cross-platform merging — is not released. `package.json` / `release-notes.json` still say `0.9.1`, and npm's latest is still `0.9.1`. It has been verified on isolated copies and applied to this machine's real profile (with a backup), and this round adds cross-platform safe restore, explicit AGENTS.md merge preview/commit, macOS init-push/first-pull/manual-watcher fixes, and DSH 0.3.0-rc.5 verification — still not committed or released.
 
 ## HTTP route admission
 
@@ -78,27 +80,48 @@ capability detection. The floor is measured, not guessed; tighten it only when 0
 - **Platform differences follow the panel's supported state**: the current engines cover all 12 groups; a platform-specific source that is unavailable is marked unsupported instead of being silently skipped.
 - **Browser profiles never enter the repo**: `browser-profiles`, `Login Data`, `Cookies` and friends are blocked at three layers.
 - **`$DSH_HOME/cordis.patch.yml` is not synced**: DSH can apply a home-level `cordis.patch.yml` overlay on top of the profile patch (`ui-cua.enabled`, `offerSkill`, etc. are often placed there). This file is neither captured nor restored today; settings written there stay on this machine.
-- **Computer-use switches follow the platform lane**: the `ui-cua` entry syncs with the platform lane (Windows uses `profile/cordis.patch.yml`; macOS / Linux use `profile/<platform>/cordis.patch.yml`), so it works across same-platform machines but is not shared between macOS and Windows (`cua-*` provider rows stay in the platform lane too).
+- **Cross-platform porting/merging runs on the Node engine; PowerShell applies shared files and protects against foreign-lane overwrite**: macOS / Linux translates and merges cross-platform boot snapshots entry by entry. On Windows, PowerShell applies the shared root with placeholder expansion; when only a foreign platform lane (`profile/darwin/`, `profile/linux/`) exists, it no longer aborts on missing root `package.json` — it preserves the local boot profile, stages the foreign files for review, and continues applying portable groups. Computer-use switches (`ui-cua` and `cua-*` provider rows) and models (`profile/models.yml`) now travel in the shared snapshot instead of a platform lane; on a cross-platform pull, machine entries whose paths cannot be resolved here or whose plugin is not installed keep this machine's version or are skipped (reported in `skippedByScope`), so another system's executable paths are never applied verbatim.
+- **Same-platform version drift still keeps the local boot profile**: the bundle list, cordis patch, dependencies and lock are left untouched, but the model list still updates from the shared `profile/models.yml` on both engines. Only cross-platform pulls (Node side) are ported and merged for the boot package and machine patches.
+- **`presets` group archives the legacy `.agent-presets` folder only**: DSH 0.3 no longer reads `.agent-presets` (upstream `compositions.md` explicitly states "Nothing reads that directory any more"). Active presets are `preset-*` declaration rows in `cordis.patch.yml` (synced via the `profile` group) and preset bundles (synced via `package.json`).
+- **`prompt-inject.md` is legacy**: current DSH hosts no longer read `$DSH_HOME/prompt-inject.md`; the plugin backs it up only when present.
 - **The built-in `computer-use` skill outranks a user-directory skill of the same name**: since DSH 0.3.0-rc.2 (and still in 0.3.0-rc.3), with native computer use enabled the bundled `computer-use` skill shadows `~/.dsh/skills/computer-use` (a project-level skill still wins). The plugin still mirrors the user skills directory as-is; keep a custom version as a project-level skill or set `offerSkill: false` on the CUA provider row.
+
+
+### Explicit AGENTS.md merge & cross-platform safe restore (issues #33 / #34 / #35, unreleased)
+
+- **Shared single copy stays canonical for daily sync.** `prompt/AGENTS.md` and `profile/models.yml` remain one shared snapshot (applied with backups). What is new is safety recovery for legacy lane snapshots plus an explicit, opt-in merge tool.
+- **Safe restore (#34, both engines)**: `apply.ps1` no longer `Die`s when root `profile/package.json` is missing; it resolves one source directory (shared root → native `win32` lane → foreign `darwin`/`linux` lane) and reads package, lock, patch and contract from that single directory. Missing `package.json`, foreign-lane-only snapshots, or broken contract JSON keep the local boot profile and stage raw files under `profile-from-cloud/raw/` while skills, prompt, presets, models and settings continue per scope. When profile is preserved, `pnpm install`, junction cleanup and hard bundle-resolution failures are skipped; shared `profile/models.yml` still updates model rows (unless empty or carrying unexpanded tokens). Both engines write `apply-last-result.json` (`status: "full" | "partial"`); foreign-lane-only prompts are translated into `prompt-from-cloud/AGENTS.md` and never overwrite an existing handwritten local prompt (`dryRun` writes nothing, repeated apply is idempotent).
+- **Explicit AGENTS.md merge (#35)**: only `AGENTS.md` gains merging, never automatically. Entry points: "Merge…" on an `AGENTS.md` conflict row (writes a `合并-Merged/` copy and sets conflict `choice='merge'` for `sync.ps1` to apply on the next Pull) and a persistent card under "Cross-platform" for everyday merging. Diff3 3-way merge with a supplied trusted base, or two-way per-hunk manual choice without one — never blind concatenation. While any conflict is unresolved the API returns `mergedText: ""`. Commit checks preview SHA-256 hashes (409 stale rejection), rejects conflict markers and empty output, verifies byte-identical backups before writing, uses strict atomic rename writes with rollback on failure, never overwrites foreign platform lane files, respects the `prompt/AGENTS.md` scope switch (403 when disabled), and never auto-pushes.
+- **macOS init push / first pull / manual post-exit fixes (issues raised in PR #31, implemented independently)**: PR #31 itself is not merged (its `git init && git add -A` lacks a stray-file guard and can push personal files, and its bare `--force-with-lease` fails with `stale info`). Its real findings are fixed and hardened: safe initialization runs before `capture`, recursive stray-file allowlist on non-git dirs, non-empty cloud refusal before any commit (judged by branch tree file count, including empty-tree branches via explicit lease), first pull bootstraps empty directories via `bootstrapRepo`, host probe fetches real branch refs instead of `HEAD` with proper cache invalidation, `.ps1` runner skeleton ships in repos while `同步-*.sh/.cmd` are git-excluded locally, `-Manual` lets explicit "Push/Pull now (on exit)" bypass `autoPush`/`autoPull` second gates (auto watchers keep them) on both `post-exit.mjs` and `post-exit.ps1`, live push uses `StringDecoder` + `'close'` + single finish and no longer runs a duplicate `git push`, and POSIX `apply`/`restore` write `config-sync-pending-paths.json` / `config-sync-absolute-paths.json` and read saved custom roots.
 
 ## Upgrading across DSH versions
 
-`profile/host-contract.json` (Windows root contract) or `profile/<platform>/host-contract.json` (the Node
-engine's per-platform lane) records which host version and platform produced a boot snapshot; it is not an
-install-time upper bound for the plugin. When pulling:
+There is one shared `profile/host-contract.json` (legacy `profile/<platform>/host-contract.json` is read only
+for migration). It records which host version and platform produced a boot snapshot; it is not an install-time
+upper bound for the plugin. On pull, the plugin first checks whether the snapshot came from another OS, then
+compares versions:
 
-- **Matching versions**: the profile configuration is applied with the historical semantics.
-- **Different versions**: keep this machine's bundle list, cordis patches, model configuration,
+- **Same platform, matching versions**: apply the shared boot snapshot — machine entries of `cordis.patch.yml` come from the shared root and model entries are taken wholesale from the shared `profile/models.yml` (if that file is missing, the local model entries are kept); the global prompt comes from the shared `prompt/AGENTS.md`. Portable content such as skills, prompts and presets keeps syncing.
+- **Same platform, different versions**: keep this machine's bundle list, cordis patches, model configuration,
   `pnpm-lock.yaml` / dependencies and `cordis.yml`; the repo's boot files are staged under
-  `~/.dsh/profile-from-cloud/raw/` for review. Portable content such as skills, prompts and presets keeps syncing.
-- **Legacy repo with no usable contract**: this machine's boot profile is kept and the repo boot files are
-  only staged for comparison; portable content still syncs, and historical sessions remain protected by the
-  session-log guard.
+  `~/.dsh/profile-from-cloud/raw/` for review. In this case the shared `profile/models.yml` still updates the model list on both engines while the rest of the local boot profile (bundles, patches, dependencies, lock) is kept. Portable content such as skills, prompts and presets keeps syncing.
+- **Cross-platform (foreign snapshot, Node engine)**: no longer staged only — it is ported to this machine and merged/applied: `package.json` is merged local-first and gains the other side's extra dependencies (new dependencies are installed with the client's bundled `pnpm install`; a failed install rolls `package.json` back and reports an error), while local `link:` / `file:` dependencies that cannot be resolved here are dropped and reported; `cordis.patch.yml` entries are translated/filtered one by one (entries whose paths cannot be resolved here or whose plugin is not installed keep this machine's version or are skipped, and are reported in `skippedByScope`); the shared `profile/models.yml` is applied wholesale; `AGENTS.md` is translated and applied (backed up first, translated copy archived at `~/.dsh/prompt-from-cloud/AGENTS.md`); original boot files are archived under `profile-from-cloud/raw/`. Windows and macOS share `prompt/AGENTS.md`, so it syncs in both directions.
+- **Legacy repo with no usable contract**: on the same platform, this machine's boot profile is kept and the repo boot files are only staged for comparison; if the snapshot is recognised as foreign, the cross-platform porting merge above applies (Node side). Portable content still syncs, and historical sessions remain protected by the session-log guard.
+
+**Legacy platform lanes are read-only compatible and migrated away**: old `profile/<platform>/`, `prompt/<platform>/AGENTS.md` and `settings/<platform>/<laned>` entries are still readable; when a legacy lane and the shared root coexist, the newest mtime wins (ties go to the shared root, and the boot snapshot and its contract are always read from the same source). After capture writes the shared root, it removes the old lanes and queues the old cloud paths for deletion on the next push (it never deletes before writing). The shared snapshot is the only copy going forward — there are no platform lanes.
 
 The policy does not pretend that dropping a few experimental bundles makes a boot profile cross-version safe:
 host-bound services, old patches and lockfiles can still mismatch. It deliberately under-copies boot files on
-version drift. The plugin uses capability detection and public APIs, but **cannot guarantee every future
+same-platform version drift; foreign snapshots go through the porting merge above. The plugin uses capability detection and public APIs, but **cannot guarantee every future
 breaking DSH change will work without a plugin update**.
+
+### Verified against DSH 0.3.0-rc.5 (2026-12-23)
+
+This machine now runs DSH **0.3.0-rc.5** (Electron 44.11.5), the latest release on GitHub and npm (`next` tag; published 2026-12-23). Release notes cover only pwsh `description` optionality and foreground-timeout-to-background status display. Comparing rc.4 to rc.5 across 14 host packages: 13 have zero runtime `lib/` changes, and the two that changed (`dsh-tool-pwsh`, `dsh-client-ui-tool`) are not referenced by this plugin. Verified live on rc.5: `Runtime.getVersion()` returns `0.3.0-rc.5`; the client's `config-sync` sidebar entry is active; all 13 `/config-sync/*` routes return 401 without credentials (plain `unauthorized`) and 404 for bogus paths; upstream `loadProfileDirectory` loads all 22 profile bundles with `skippedBundles: []`; top-level `engines.dsh: ">=0.2.2-rc.5"` satisfies rc.5 via `evaluatePluginCompatibility` (no `compatibility.json` exemption needed). Session logs remain V4 (`session.v4.jsonl.zstd`, guard `ok:true, gaps:0` on live logs); `session_projcache` and `storages/workspace.json` layouts are unchanged; `settings.yaml` is retired (settings live in `cordis.patch.yml`, backed up by the `profile` group). Self-test fixtures now use `0.3.0-rc.5`; lower bound stays `>=0.2.2-rc.5`.
+
+### Verified against DSH 0.3.0-rc.4 (2026-12-20)
+
+The latest npm release, `@deepseek-ai/dsh@0.3.0-rc.4` (2026-12-17), was checked: its release notes list only a Bash-tool `description` parameter compatibility improvement, and the rc.3→rc.4 comparison contains four commits (Bash compatibility and release sync). The host packages this plugin relies on (`dsh-app-boot`, `dsh-plugin-manager`, `dsh-host-webserver`, `dsh-web-app`, `dsh-base`, `dsh-official-bundles`, `dsh-session-persistence-sqlite`, `dsh-cordis-host-runner`, `dsh-client-ui-plugin-manager`) differ between rc.3 and rc.4 only in `package.json` version fields; their `lib` code is unchanged, and the upgrade guide has no new rc.3→rc.4 entry. No plugin interface change is therefore needed: the self-test fixtures now use rc.4 and the issue #30 scoped dependency / bundle regressions still pass. This machine has since been updated to DSH 0.3.0-rc.4 (Electron 44.11.5, Desktop profile) and verified live: the `config-sync` entry registered by `dsh-profile-config-sync` in the client's `sidebar.panellist` is active; unauthenticated requests to `/config-sync/status` and `/config-sync/scope` return 401 (a nonexistent `/config-sync/nonexistent-xyz` returns 404), showing the routes are registered with authentication enforced; the installed 0.9.1 `missingDeps` / `unresolvedBundles` checks against the real rc.4 host report 11 dependencies and 22 bundles with `missing=[]` and `unresolved=[]`, so the issue #30 fix still holds on rc.4. The lower bound remains `>=0.2.2-rc.5`.
 
 ### Verified against DSH 0.3.0-rc.3 (2026-12-16)
 
@@ -134,12 +157,12 @@ Push once on machine A, pull once on machine B.
 Machine A ──────────────────────► remote (Gitee / GitHub / self-hosted) ──────► Machine B
 1 install the plugin                                                          1 install the client (same version preferred), launch once
 2 panel: local repo + cloud URL                                               2 install the plugin, same local repo + cloud URL
-3 click "init push"                                                           3 click "pull" (same-version applies boot config; version drift keeps this machine's boot profile)
+3 click "init push"                                                           3 click "pull" (same-platform matching versions apply boot config; same-platform version drift keeps the local boot profile; cross-platform is ported/merged)
 ```
 
 | Prerequisite | Requirement | Otherwise |
 |---|---|---|
-| Client version | **same version preferred** (`profile\host-contract.json` records the producer) | on a version difference, pull keeps this machine's boot profile and continues syncing portable content (no forced overwrite) |
+| Client version | **same version preferred** (shared `profile/host-contract.json` records the producer) | on same-platform version drift, pull keeps this machine's boot profile (the shared models still update on both engines) and continues syncing portable content; cross-platform pulls are ported and merged (Node engine side) |
 | Target `.dsh` | the client has been launched at least once | `[X] target profile does not exist`, pull exits |
 | Built-in runtime | `<AppRoot>\node.exe` or the client binary | sessions' `cwd` cannot be rewritten — **the session list will be empty** |
 | git | installed on both sides | `git.exe not found` |
@@ -227,10 +250,10 @@ All **12 groups are checked by default**; each group and each item can be unchec
 
 | Group | Cloud dir | Items |
 |---|---|---|
-| profile | `profile/` | package.json / lock / cordis (mandatory, cannot be unchecked) |
-| prompt | `prompt/` | `AGENTS.md`, `prompt-inject.md` |
+| profile | `profile/` | package.json / lock / cordis.patch.yml / cordis.yml / pnpm-workspace.yaml; models are stored separately in `profile/models.yml` (mandatory, cannot be unchecked) |
+| prompt | `prompt/` | `AGENTS.md` (one shared copy); `prompt-inject.md` (legacy, only when present) |
 | skills | `skills/` | one directory per skill |
-| presets | `presets/` | one entry per preset |
+| presets (legacy archive) | `presets/` | legacy `.agent-presets/` archive only (not read by DSH 0.3+); active `preset-*` rows sync via `profile` and preset bundles via `package.json` |
 | market ledger | `storages-record/` | two ledger JSON files |
 | plugin settings | `settings/` | 13 files |
 | memory | `mnemon/` | the whole directory |
@@ -239,6 +262,8 @@ All **12 groups are checked by default**; each group and each item can be unchec
 | extra paths | `extra/` | absolute paths you add |
 | workspaces | `workspace/` | every registered workspace |
 | sessions | `conversations/` | logs, attachments and projcache (projcache is capture-only; restore skips it and the local host rebuilds it) |
+
+One shared snapshot for all platforms: `profile/package.json`, `profile/cordis.patch.yml`, `profile/models.yml`, `profile/host-contract.json`, `prompt/AGENTS.md` and the path-bearing workspace `settings/` files are written only to the shared root — there are no `profile/<platform>/` lanes; OS differences are ported/merged at pull time (see [Upgrading across DSH versions](#upgrading-across-dsh-versions)). Legacy lanes are read-only compatible and cleaned up by capture.
 
 Scope is stored in `~\.dsh\config-sync-scope.json` (machine-local, only the deltas). An optional switch also deletes the cloud copy when you uncheck something — off by default.
 
@@ -252,8 +277,8 @@ Scope is stored in `~\.dsh\config-sync-scope.json` (machine-local, only the delt
 ## Sync conflicts
 
 1. `sync.ps1 pull` fetches, checks fast-forward, then intersects changed paths with local modifications. On a hit it **backs up both sides**, writes `~\.dsh\sync-conflicts.json` and exits 6 — repository and config untouched, HEAD not reset.
-2. The panel shows a conflict card: one row per file, expandable previews, “use local / use cloud” per row (plus both-all buttons), and “restore local/cloud copy” from the backup.
-3. Applying the choice deletes the working copy so git can fast-forward, then writes the local picks back as a normal local change.
+2. The panel shows a conflict card: one row per file, expandable previews, “use local / use cloud” per row (plus both-all buttons), “restore local/cloud copy” from the backup, and “Merge…” on `AGENTS.md` rows.
+3. Applying the choice deletes the working copy so git can fast-forward, then writes the local picks back as a normal local change. Choosing Merge (`choice='merge'`) writes the confirmed merged file (`合并-Merged/`) back after fast-forward; nothing is auto-pushed. Everyday merging outside a conflict list lives under the "Cross-platform" section's "Merge AGENTS.md" card (see Explicit AGENTS.md merge above).
 
 ## Auto sync (both switches off by default)
 

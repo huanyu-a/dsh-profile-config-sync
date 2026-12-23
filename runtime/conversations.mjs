@@ -286,8 +286,8 @@ export function captureConversations({ repoRoot, dshHome, scope = null, log = co
     const wanted = new Map()
     for (const abs of listFiles(srcRoot)) {
       const relLocal = relative(srcRoot, abs).split(BS).join('/')
-      // 运行期锁文件不进仓库：`session.lock` 只是「这个会话正被某个进程打开」的标记，
-      // 铺到另一台机器上会变成一条指向不存在的 pid 的陈旧锁，DSH 可能据此以为会话在占用。
+      // 运行期锁文件不进仓库：`session.lock` 是 0 字节的内核文件锁目标（POSIX flock / Windows 独占句柄），
+      // 不是 pid 文件；铺到另一台机器上没有意义，直接跳过。
       if (/(^|\/)session\.lock$/.test(relLocal)) continue
       // 附件块里的 .db 可能是用户真实附件；只有会话/缓存/策略块里的 SQLite 才是运行态，跨机必跳过。
       if (block.dst !== 'attachments' && isSessionDatabaseFile(relLocal)) continue

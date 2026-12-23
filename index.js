@@ -18,11 +18,18 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn } from 'node:child_process'
+import { StringDecoder } from 'node:string_decoder'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { gunzipSync } from 'node:zlib'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { writeFileAtomicSync } from './runtime/atomic-write.mjs'
+import {
+  hashPromptText, mergePromptText, validatePromptForCommit, writePromptAtomicSync,
+} from './runtime/prompt-merge.mjs'
+import {
+  expandTokenText, missingTokens, probeLocal, readSyncRoots, toTokenText,
+} from './runtime/sync-engine.mjs'
 import { SETTINGS_SOURCES, settingsSourcePath as settingsSourcePathOf, zeroVolatileFields } from './runtime/settings-sources.mjs'
 import {
   EXTRA_CONFIG_NAME, EXTRA_DEFAULT_EXCLUDE, EXTRA_DEFAULT_SKIP_DIRS, EXTRA_HARD_MAX_BYTES,
@@ -425,6 +432,7 @@ function writeSettings(dshHome, s) {
   const payload = JSON.stringify(merged, null, 2) + '\n'
   // 这份文件里有 WebDAV 密码与更新令牌：POSIX 上收紧到仅本人可读写（Windows 靠用户目录 ACL，0o600 是空操作）
   writeFileAtomicSync(settingsPath(dshHome), payload, { mode: 0o600 })
+  clearWebdavProbeCache()
 }
 
 /** 没配过时给一个能用的默认私钥：优先 gitee 那把，其次通用 id_ed25519。 */
@@ -482,6 +490,11 @@ function isFile(path) {
 function isRepoDir(dir) {
   if (!dir || !isFile(join(dir, 'profile', 'package.json'))) return false
   return isFile(join(dir, 'apply.ps1')) || isFile(join(dir, 'sync-engine.mjs'))
+}
+
+/** 是否是 git 工作树（有 .git 目录或 worktree 的 .git 文件）。WebDAV 目录允许没有 .git。 */
+function isGitWorkTreeDir(dir) {
+  return Boolean(dir) && (isDir(join(dir, '.git')) || isFile(join(dir, '.git')))
 }
 
 /**
@@ -610,21 +623,34 @@ function lsRemoteHeads(url, settings) {
   return probeRemote(url, settings).then((p) => (p ? p.heads : null))
 }
 
-/** 临时 bare 仓库里数一次远端某个分支的文件数；失败返回 null。 */
-async function remoteFileCount(url, settings, quiet) {
+/**
+ * 临时 bare 仓库里数远端分支树的文件数；失败返回 null。
+ * 不 fetch 字面量 'HEAD'：远端默认分支可能指向未出生的 master 而内容在 main（实测误报「连不上云端」）。
+ * 改 fetch 显式分支 refspec `+refs/heads/<b>:refs/heads/<b>` 并优先读默认分支/main，默认分支空树时看其它分支（最多 4 个）。
+ */
+async function remoteFileCount(url, settings, branchNames = [], defaultBranch = '') {
   const env = gitProbeEnv(settings)
   let dir = ''
   try {
     dir = mkdtempSync(join(tmpdir(), 'dcs-probe-'))
     if (!(await runGit(['init', '--bare', '--quiet', dir], env, 15000)).ok) return null
-    // 只取树对象；远端不认 partial clone 时退回普通浅取
-    let fetched = await runGit(['-C', dir, 'fetch', '--depth', '1', '--no-tags', '--filter=blob:none', url, 'HEAD'], env, 45000)
-    if (!fetched.ok) fetched = await runGit(['-C', dir, 'fetch', '--depth', '1', '--no-tags', url, 'HEAD'], env, 45000)
-    if (!fetched.ok) return null
-    const tree = await runGit(['-C', dir, 'ls-tree', '-r', '--name-only', 'FETCH_HEAD'], env, 15000)
-    if (!tree.ok) return null
-    const files = tree.out.split('\n').filter((line) => line.trim()).length
-    return files
+    const rank = (n) => (n === defaultBranch && defaultBranch ? 0 : n === 'main' ? 1 : 2)
+    const ordered = [...branchNames].sort((a, b) => rank(a) - rank(b))
+    let lastCount = 0
+    let anyFetched = false
+    for (const b of ordered.slice(0, 4)) {
+      const refspec = `+refs/heads/${b}:refs/heads/${b}`
+      let fetched = await runGit(['-C', dir, 'fetch', '--depth', '1', '--no-tags', '--filter=blob:none', url, refspec], env, 45000)
+      if (!fetched.ok) fetched = await runGit(['-C', dir, 'fetch', '--depth', '1', '--no-tags', url, refspec], env, 45000)
+      if (!fetched.ok) continue
+      anyFetched = true
+      const tree = await runGit(['-C', dir, 'ls-tree', '-r', '--name-only', `refs/heads/${b}`], env, 15000)
+      if (!tree.ok) continue
+      const files = tree.out.split('\n').filter((line) => line.trim()).length
+      lastCount = files
+      if (files > 0) return files
+    }
+    return anyFetched ? lastCount : null
   } catch {
     return null
   } finally {
@@ -638,15 +664,28 @@ async function probeRemote(url, settings) {
   if (hit && Date.now() - hit.at < REMOTE_PROBE_TTL) return hit.value
   // 先数分支（便宜），0 个分支就不用 fetch 了
   const headsEnv = gitProbeEnv(settings)
-  const heads = await new Promise((resolve) => {
-    execFile(resolveGitExe(), ['ls-remote', '--heads', url], { windowsHide: true, timeout: 15000, env: headsEnv }, (err, stdout) => {
-      resolve(err ? null : String(stdout || '').split('\n').filter((line) => line.includes('refs/heads/')).length)
+  const readLs = (args) => new Promise((resolve) => {
+    execFile(resolveGitExe(), args, { windowsHide: true, timeout: 15000, env: headsEnv }, (err, stdout) => {
+      resolve(err ? null : String(stdout || ''))
     })
   })
+  let lsOut = await readLs(['ls-remote', '--symref', url, 'HEAD', 'refs/heads/*'])
+  if (lsOut === null) lsOut = await readLs(['ls-remote', '--heads', url])
+  let branchNames = []
+  let defaultBranch = ''
+  if (lsOut !== null) {
+    for (const line of lsOut.split('\n')) {
+      const sym = line.match(/^ref:\s+refs\/heads\/([^\s]+)\s+HEAD/)
+      if (sym) { defaultBranch = sym[1]; continue }
+      const m = line.match(/^[0-9a-f]{40,64}\s+refs\/heads\/(.+)$/)
+      if (m && !branchNames.includes(m[1])) branchNames.push(m[1])
+    }
+  }
+  const heads = lsOut === null ? null : branchNames.length
   let value = null
   if (heads === null) value = { heads: null, files: null }
   else if (heads === 0) value = { heads: 0, files: 0 }
-  else value = { heads, files: await remoteFileCount(url, settings, 'quiet') }
+  else value = { heads, files: await remoteFileCount(url, settings, branchNames, defaultBranch) }
   remoteProbeCache.set(url, { at: Date.now(), value })
   return value
 }
@@ -675,9 +714,8 @@ async function probeWebdavRemote(settings) {
 }
 
 function clearWebdavProbeCache() {
-  for (const k of remoteProbeCache.keys()) {
-    if (String(k).startsWith('webdav:')) remoteProbeCache.delete(k)
-  }
+  // git 与 webdav 探测缓存一起清：推送/拉取/改设置成功后，下一轮 status 必须看到最新云端状态
+  remoteProbeCache.clear()
 }
 
 /** 只读缓存，不触发任何网络动作。 */
@@ -821,7 +859,8 @@ function asarBundleNames(appRoot) {
 }
 
 /**
- * bundle 解析顺序与 DSH 一致：profile\node_modules 优先，再宿主的 node_modules（解包版路径 / asar 包内）。
+ * bundle 可解析性探测：同时检查 profile/node_modules 与宿主 node_modules（解包版路径 / asar 包内）。
+ * （宿主实际 loadProfileDirectory 解析顺序是 installationAnchor 优先、profile 其次；这里只做存在性体检。）
  *
  * issue #30：包名是 npm 写法，scoped 包形如 @scope/name。搜索根是平台路径，
  * `/` 在 Windows 与 POSIX 上 path.join 都认，绝不能再手动换成 `\` ——
@@ -1300,8 +1339,8 @@ async function inspect(config) {
   }
   if (localVersion && contractVersion && !versionMatch) {
     advice.push(t(
-      `两端客户端版本不同：本机 ${localVersion}，仓库契约 ${contractVersion}。拉取会保留本机启动配置（bundle / 补丁 / 模型 / 依赖），其余可移植内容继续同步`,
-      `The two clients differ: this machine ${localVersion}, repo contract ${contractVersion}. Pull keeps this machine's boot profile (bundles, patches, models, dependencies) and continues syncing portable content.`,
+      `两端客户端版本不同：本机 ${localVersion}，仓库契约 ${contractVersion}。同平台拉取会保留本机启动配置（bundle / 补丁 / 依赖），模型列表按共享 profile/models.yml 同步；另一套系统的配置会按本机路径移植合并`,
+      `The two clients differ: this machine ${localVersion}, repo contract ${contractVersion}. Same-platform pulls keep this machine's boot profile (bundles, patches, dependencies) while the shared profile/models.yml still syncs; another OS's config is ported and merged for this machine.`,
     ))
   }
   if (unresolved.length) {
@@ -2334,7 +2373,7 @@ function psWinArg(value) {
  *    detached=false 立刻就在写日志。所以这里不 detached，而是让一个短命 powershell 用
  *    Start-Process 把真正的 post-exit 起成独立进程 —— 父进程（DSH）退出后它照样活着。
  */
-async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs = [], closeRequested = false }) {
+async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs = [], closeRequested = false, manual = false }) {
   const script = autoScript(dshHome, repo)
   if (!script) {
     return { ok: false, error: t(
@@ -2354,13 +2393,14 @@ async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs =
     if (isFile(lockFile)) {
       const lockText = readFileSync(lockFile, 'utf8')
       const lockPid = Number((lockText.match(/"pid"\s*:\s*(\d+)/) || [])[1])
-      if (lockPid > 0) {
+      if (lockPid > 0 && lockPid !== process.pid) {
         let alive = false
         try { process.kill(lockPid, 0); alive = true } catch { alive = false }
         if (alive) {
           const lockMode = (lockText.match(/"mode"\s*:\s*"([a-z]+)"/) || [])[1]
-          // 同一种同步已经在等，直接复用，别再加一个并行的
-          if (lockMode === mode) return { ok: true, pid: lockPid, reused: true }
+          const lockManual = /"manual"\s*:\s*true/.test(lockText)
+          // 同一种同步已经在等，直接复用；但手动一次性同步不能复用受自动开关约束的守护
+          if (lockMode === mode && (!manual || lockManual)) return { ok: true, pid: lockPid, reused: true }
           // 不同的同步正在等（例如首检排了推送、用户在确认框点了拉取）：用户的手动动作优先，
           // 干掉那个还没开工的等待进程，改排这一次。
           try { process.kill(lockPid) } catch { }
@@ -2380,11 +2420,24 @@ async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs =
     if (repo) args.push('-RepoRoot', repo)
     if (appRoot) args.push('-AppRoot', appRoot)
     if (restart) args.push('-Restart')
+    if (manual) args.push('-Manual')
     if (Array.isArray(extraArgs) && extraArgs.length) args.push(...extraArgs)
+    let child
     try {
-      const child = spawn(nodeExe, [script, ...args], {
+      child = spawn(nodeExe, [script, ...args], {
         detached: true, stdio: 'ignore', windowsHide: true,
       })
+      // 等 'spawn' 或 'error' 落定再 unref：spawn 失败（ENOENT 等）是异步 'error' 事件，
+      // 不接住会走宿主 uncaughtException 崩宿主，同时这里把假 pid 报成排队成功。
+      await new Promise((resolve, reject) => {
+        const cleanup = () => { child.removeListener('spawn', onSpawn); child.removeListener('error', onErr) }
+        const onSpawn = () => { cleanup(); resolve() }
+        const onErr = (e) => { cleanup(); reject(e) }
+        child.once('spawn', onSpawn)
+        child.once('error', onErr)
+      })
+      // 之后任何迟到的 error 都吞掉，绝不冒成宿主未捕获异常
+      child.on('error', () => { })
       child.unref()
     } catch (error) {
       const msg = String((error && error.message) || error)
@@ -2394,10 +2447,10 @@ async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs =
     }
     autoState.watcherStartedAt = Date.now()
     try {
-      writeFileSync(lockFile, JSON.stringify({ pid: process.pid, mode, at: Date.now() }), 'utf8')
+      writeFileSync(lockFile, JSON.stringify({ pid: child?.pid || process.pid, mode, manual: Boolean(manual), at: Date.now() }), 'utf8')
     } catch { }
     logLaunch(dshHome, `已启动 ${mode}（Node 执行体 ${postExitScriptName()}，等 pid ${process.pid} 退出）`)
-    return { ok: true, pid: process.pid, via: 'node' }
+    return { ok: true, pid: child?.pid || process.pid, via: 'node' }
   }
 
   const logsDir = join(dshHome, 'logs')
@@ -2415,6 +2468,7 @@ async function spawnWatcher({ mode, repo, appRoot, dshHome, restart, extraArgs =
   if (repo) args.push('-RepoRoot', repo)
   if (appRoot) args.push('-AppRoot', appRoot)
   if (restart) args.push('-Restart')
+  if (manual) args.push('-Manual')
   // 更新模式要带上下载地址与校验值，交给 post-exit 的 run 段执行
   if (Array.isArray(extraArgs) && extraArgs.length) args.push(...extraArgs)
   const exe = powershellExe()
@@ -2506,17 +2560,23 @@ function closeDsh(appRoot = '') {
   // 在 macOS 上 spawn 一个不存在的可执行文件，'error' 事件没人接 —— 关不掉客户端还会掉异常）。
   if (!IS_WIN) {
     if (quitSoft()) return true
-    // 交给 AppleScript 走客户端的正常退出流程（等价于用户按 ⌘Q，配置照常落盘）
-    try {
-      spawn('/usr/bin/osascript', ['-e', 'tell application "DeepSeek Harness" to quit'],
-        { stdio: 'ignore', detached: false })
-    } catch { /* 没有 osascript 时退回下面的强杀 */ }
+    // 交给 AppleScript 走客户端的正常退出流程（仅 macOS 有 osascript；监听 error 防异步 ENOENT 崩宿主）
+    if (process.platform === 'darwin') {
+      try {
+        const oc = spawn('/usr/bin/osascript', ['-e', 'tell application "DeepSeek Harness" to quit'],
+          { stdio: 'ignore', detached: false })
+        oc.on?.('error', () => { })
+        oc.unref?.()
+      } catch { /* 没有 osascript 时退回下面的强杀 */ }
+    }
     // 6 秒后还在就按可执行文件整族结束（用户已经点过「立即同步」，明确授权关闭）
     const timer = setTimeout(() => {
       // 按可执行文件路径精确结束：按名字会把「等客户端退出的 post-exit.mjs」一起杀掉，
       // 于是用户点完「立即拉取」反而什么都没发生。
       try {
-        spawn('/usr/bin/pkill', ['-f', clientProcessPattern(appRoot || resolveAppRoot(''))], { stdio: 'ignore' })
+        const pc = spawn('/usr/bin/pkill', ['-f', clientProcessPattern(appRoot || resolveAppRoot(''))], { stdio: 'ignore' })
+        pc.on?.('error', () => { })
+        pc.unref?.()
       } catch { }
     }, 6000)
     try { timer.unref?.() } catch { }
@@ -4156,8 +4216,8 @@ function writeScope(dshHome, scope) {
   return file
 }
 
-// 必需组：不许取消勾选 —— 因为不勾就会报错，而不是"少同步一点"。
-// profile 里的 package.json / cordis.patch.yml 是 apply 的前置条件（仓库里缺它们 apply.ps1 直接 Die），
+// 必需组：profile 是启动配置主组，默认钉死开启；若仓库缺少本机可用的启动配置，
+// apply 会保留本机 profile 并继续其余可移植项（#34 起不再因缺 package.json 整次中止）。
 // host-contract.json 是两端版本一致性校验（丢了它版本不一致也照铺，客户端可能起不来）。
 const SCOPE_REQUIRED_GROUPS = ['profile']
 function scopeGroupRequired(id) { return SCOPE_REQUIRED_GROUPS.includes(id) }
@@ -4392,7 +4452,7 @@ function collectScopeGroups(dshHome, appRoot) {
 
   const promptFiles = ['AGENTS.md', 'prompt-inject.md'].filter((f) => existsSync(join(dshHome, f)))
   groups.push({ id: 'prompt', titleZh: '全局提示', titleEn: 'Global prompts',
-    descZh: 'AGENTS.md 与 prompt-inject.md，所有会话共用的提示词', descEn: 'AGENTS.md and prompt-inject.md — prompts shared by every session',
+    descZh: 'AGENTS.md（现行全局提示）；prompt-inject.md（旧版遗留，仅在有该文件时备份）', descEn: 'AGENTS.md (active global prompt); prompt-inject.md (legacy, backed up only if present)',
     items: promptFiles.map((f) => ({ id: f, label: f })) })
 
   const skills = listSubDirs(join(dshHome, 'skills'))
@@ -4401,8 +4461,8 @@ function collectScopeGroups(dshHome, appRoot) {
     items: skills.map((n) => ({ id: n, label: n })) })
 
   const presets = listSubDirs(join(dshHome, '.agent-presets'))
-  groups.push({ id: 'presets', titleZh: 'Agent 预设', titleEn: 'Agent presets',
-    descZh: 'Agent 预设目录（新建/编辑过的预设）', descEn: 'Agent preset folders',
+  groups.push({ id: 'presets', titleZh: 'Agent 预设（旧目录留档）', titleEn: 'Agent presets (legacy folder archive)',
+    descZh: '旧版 .agent-presets 目录留档（DSH 0.3 起宿主已不再读取）；现行预设随 profile 补丁里的 preset-* 声明行（profile 组）与预设 bundle（package.json 依赖）同步', descEn: 'Legacy .agent-presets archive (not read by DSH 0.3+); active presets sync via preset-* rows in profile patches (profile group) and preset bundles (package.json)',
     items: presets.map((n) => ({ id: n, label: n })) })
 
   const ledgerDir = join(dshHome, 'storages', '@montersy123', 'dsh-skill-market', 'data')
@@ -4643,12 +4703,368 @@ async function handleExtraConfig(req, res, config) {
   }
 }
 
+// ── AGENTS.md 显式合并（issue #35）：只经 /config-sync/conflict 显式调用，不自动合并、不自动推送 ──
+const PROMPT_SOURCE_RELS = [
+  'prompt/AGENTS.md',
+  'prompt/win32/AGENTS.md',
+  'prompt/darwin/AGENTS.md',
+  'prompt/linux/AGENTS.md',
+]
+
+function resolvePromptSourceRel(raw) {
+  const rel = String(raw || 'prompt/AGENTS.md').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  if (!PROMPT_SOURCE_RELS.includes(rel)) {
+    throw new Error(t(`不支持的提示词来源路径：${rel}`, `Unsupported prompt source path: ${rel}`))
+  }
+  return rel
+}
+
+function repoAbsForPromptRel(repo, rel) {
+  return join(repo, ...rel.split('/'))
+}
+
+function promptMergeCommonInfo(repo, dshHome) {
+  const localPath = join(dshHome, 'AGENTS.md')
+  const localExists = isFile(localPath)
+  return {
+    repo,
+    scopeEnabled: scopeItemEnabled(readScope(dshHome), 'prompt', 'AGENTS.md'),
+    localPrompt: { exists: localExists, size: localExists ? statSync(localPath).size : 0 },
+    promptSources: PROMPT_SOURCE_RELS.map((rel) => {
+      const abs = repo ? repoAbsForPromptRel(repo, rel) : ''
+      const exists = Boolean(abs && isFile(abs))
+      return {
+        rel,
+        exists,
+        size: exists ? statSync(abs).size : 0,
+        lane: rel !== 'prompt/AGENTS.md',
+        platform: rel === 'prompt/AGENTS.md' ? 'shared' : rel.split('/')[1],
+        foreign: rel !== 'prompt/AGENTS.md' && rel.split('/')[1] !== process.platform,
+      }
+    }),
+  }
+}
+
+function promptTokenRoots(dshHome, config) {
+  let detected = {}
+  try { detected = probeLocal({ dshHome, appRoot: config?.appRoot || '' }) } catch { detected = {} }
+  return readSyncRoots(dshHome, detected || {})
+}
+
+function handlePromptPreview(req, res, body, dshHome, config) {
+  const scopeEnabled = scopeItemEnabled(readScope(dshHome), 'prompt', 'AGENTS.md')
+  if (!scopeEnabled) {
+    sendJson(res, 403, {
+      ok: false,
+      code: 'scope-disabled',
+      error: t('「同步内容 → 提示词 → AGENTS.md」未勾选，按规则不做合并', 'prompt/AGENTS.md scope is disabled; merge is disabled too'),
+    })
+    return
+  }
+  const sourcePath = resolvePromptSourceRel(body.sourcePath)
+  const repo = resolveRepo(config?.repoPath, dshHome).repo || ''
+  let localRaw = ''
+  let cloudRaw = ''
+  let localHash = ''
+  let cloudHash = ''
+  let conflictMode = false
+  if (body.conflictItemPath) {
+    // git 拉取冲突模式：读冲突清单对应项的完整本机/云端备份副本（预览字段只有截断预览，不能拿来做合并）
+    const obj = readConflicts(dshHome)
+    if (!obj || obj.broken || !Array.isArray(obj.items)) throw new Error(t('当前没有可用的冲突清单', 'No usable conflict list'))
+    const item = obj.items.find((it) => String(it.path) === String(body.conflictItemPath))
+    if (!item) throw new Error(t('冲突清单里没有这一项', 'Item not in conflict list'))
+    const base = String(obj.backupDir || '')
+    if (!base) throw new Error(t('冲突清单没有记录备份目录', 'Conflict list has no backup directory'))
+    const localSub = isDir(join(base, '本机-Local')) ? '本机-Local' : 'files'
+    const cloudSub = isDir(join(base, '云端-Cloud')) ? '云端-Cloud' : 'files-cloud'
+    const lFile = join(base, localSub, String(item.path))
+    const cFile = join(base, cloudSub, String(item.path))
+    localRaw = isFile(lFile) ? readFileSync(lFile, 'utf8') : ''
+    cloudRaw = isFile(cFile) ? readFileSync(cFile, 'utf8') : ''
+    localHash = isFile(lFile) ? hashPromptText(readFileSync(lFile, 'utf8')) : '0'.repeat(64)
+    cloudHash = isFile(cFile) ? hashPromptText(readFileSync(cFile, 'utf8')) : '0'.repeat(64)
+    conflictMode = true
+  } else {
+    const localPath = join(dshHome, 'AGENTS.md')
+    const cloudPath = repo ? repoAbsForPromptRel(repo, sourcePath) : ''
+    localRaw = isFile(localPath) ? readFileSync(localPath, 'utf8') : ''
+    cloudRaw = cloudPath && isFile(cloudPath) ? readFileSync(cloudPath, 'utf8') : ''
+    localHash = hashPromptText(localRaw)
+    cloudHash = hashPromptText(cloudRaw)
+  }
+  if (!localRaw && !cloudRaw) {
+    throw new Error(t('本机与所选来源都没有可合并的 AGENTS.md 内容', 'Both local and selected source AGENTS.md are empty'))
+  }
+  // 冲突清单里存的是仓库占位符形态，展开成本机路径方便对比
+  const roots = promptTokenRoots(dshHome, config)
+  const cloudExpanded = expandTokenText(cloudRaw, roots)
+  const localExpandedForCompare = conflictMode ? expandTokenText(localRaw, roots) : localRaw
+  const baseText = (typeof body.baseText === 'string' && body.baseText.trim()) ? body.baseText : null
+  const r = mergePromptText({
+    base: baseText,
+    local: localExpandedForCompare,
+    cloud: cloudExpanded,
+    resolutions: body.resolutions || null,
+  })
+  sendJson(res, 200, {
+    ok: true,
+    conflictMode,
+    mode: r.mode,
+    hasBase: baseText !== null,
+    scopeEnabled,
+    sourcePath,
+    localPath: conflictMode ? String(body.conflictItemPath) : join(dshHome, 'AGENTS.md'),
+    cloudPath: conflictMode ? String(body.conflictItemPath) : (repo ? repoAbsForPromptRel(repo, sourcePath) : ''),
+    localText: localExpandedForCompare,
+    cloudText: cloudExpanded,
+    localHash,
+    cloudHash,
+    hasConflicts: r.hasConflicts,
+    unresolvedCount: r.unresolvedCount,
+    mergedText: r.text,
+    conflicts: r.conflicts,
+    stats: r.stats,
+    missingCloudTokens: missingTokens(expandTokenText(cloudRaw, roots)),
+  })
+}
+
+function handlePromptCommit(req, res, body, dshHome, config) {
+  if (!scopeItemEnabled(readScope(dshHome), 'prompt', 'AGENTS.md')) {
+    sendJson(res, 403, {
+      ok: false,
+      code: 'scope-disabled',
+      error: t('「同步内容 → 提示词 → AGENTS.md」未勾选，拒绝写入合并结果', 'prompt/AGENTS.md scope is disabled; refusing to write merged prompt'),
+    })
+    return
+  }
+  const sourcePath = resolvePromptSourceRel(body.sourcePath)
+  const hex64 = /^[0-9a-f]{64}$/
+  if (!hex64.test(String(body.localHash || '')) || !hex64.test(String(body.cloudHash || ''))) {
+    throw new Error(t('缺少预览时的内容哈希，请先生成合并预览再确认', 'Missing preview hashes; generate a preview before confirming'))
+  }
+  const v = validatePromptForCommit(body.mergedText)
+  if (!v.ok) {
+    sendJson(res, 400, { ok: false, code: 'invalid-merged', error: v.errors.join('；') })
+    return
+  }
+
+  if (body.conflictItemPath) {
+    // git 拉取冲突模式：只写「合并副本」并把清单 choice 置为 'merge'，由下次「立即拉取」的 sync.ps1 落地。
+    // 不直接改 ~/.dsh/AGENTS.md，也不自动跑 git pull / push。
+    const obj = readConflicts(dshHome)
+    if (!obj || obj.broken || !Array.isArray(obj.items)) {
+      throw new Error(t('当前没有可用的冲突清单', 'No usable conflict list'))
+    }
+    const item = obj.items.find((it) => String(it.path) === String(body.conflictItemPath))
+    if (!item) throw new Error(t('冲突清单里没有这一项', 'Item not in conflict list'))
+    const relItem = String(item.path).replace(/\\/g, '/')
+    if (relItem !== sourcePath) throw new Error(t('冲突项路径与预览来源不一致，请重新预览', 'Conflict item path differs from preview source'))
+    const baseDir = String(obj.backupDir || '')
+    if (!baseDir) throw new Error(t('冲突清单没有记录备份目录', 'Conflict list has no backup directory'))
+    const localSub = isDir(join(baseDir, '本机-Local')) ? '本机-Local' : 'files'
+    const cloudSub = isDir(join(baseDir, '云端-Cloud')) ? '云端-Cloud' : 'files-cloud'
+    const lFile = join(baseDir, localSub, relItem)
+    const cFile = join(baseDir, cloudSub, relItem)
+    const curL = isFile(lFile) ? readFileSync(lFile, 'utf8') : ''
+    const curC = isFile(cFile) ? readFileSync(cFile, 'utf8') : ''
+    const curLHash = isFile(lFile) ? hashPromptText(curL) : '0'.repeat(64)
+    const curCHash = isFile(cFile) ? hashPromptText(curC) : '0'.repeat(64)
+    if (curLHash !== body.localHash || curCHash !== body.cloudHash) {
+      sendJson(res, 409, {
+        ok: false,
+        code: 'stale',
+        error: t('冲突两侧的文件在预览后已变化，本次未写入；请重新生成预览', 'Conflict files changed since preview; nothing written. Preview again'),
+      })
+      return
+    }
+    const roots = promptTokenRoots(dshHome, config)
+    let mergedNorm = String(body.mergedText).replace(/\r\n/g, '\n')
+    if (!mergedNorm.endsWith('\n')) mergedNorm += '\n'
+    // 仓库版本转回占位符（与 capture 规则一致），下次 pull 后 apply.ps1 会展开成本机路径
+    const repoOut = toTokenText(mergedNorm, roots)
+    const vr = validatePromptForCommit(repoOut)
+    if (!vr.ok) throw new Error(vr.errors.join('；'))
+
+    const mergedCopy = join(baseDir, '合并-Merged', relItem)
+    const metaBackupDir = join(baseDir, '合并前记录-' + new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, ''))
+    try {
+      mkdirSync(metaBackupDir, { recursive: true })
+      copyFileSync(conflictPath(dshHome), join(metaBackupDir, 'sync-conflicts.before.json'))
+      if (isFile(mergedCopy)) copyFileSync(mergedCopy, join(metaBackupDir, 'prev-merged.before.md'))
+      writePromptAtomicSync(mergedCopy, repoOut)
+      const oldChoice = item.choice
+      item.choice = 'merge'
+      try {
+        writeConflicts(dshHome, obj)
+      } catch (e) {
+        item.choice = oldChoice
+        throw e
+      }
+      sendJson(res, 200, {
+        ok: true,
+        conflictMode: true,
+        choice: 'merge',
+        backupDir: metaBackupDir,
+        written: ['conflict:merge'],
+        autoPushed: false,
+      })
+      return
+    } catch (error) {
+      sendJson(res, 500, {
+        ok: false,
+        error: t(`保存合并结果失败，原文件与清单已保留/回滚：${(error && error.message) || error}`, `Failed to save merged result: ${(error && error.message) || error}`),
+      })
+      return
+    }
+  }
+
+  const localPath = join(dshHome, 'AGENTS.md')
+  const repo = resolveRepo(config?.repoPath, dshHome).repo || ''
+  const cloudPath = repo ? repoAbsForPromptRel(repo, sourcePath) : ''
+  const writeRepo = body.writeRepo !== false
+  const curLocalRaw = isFile(localPath) ? readFileSync(localPath, 'utf8') : ''
+  const curCloudRaw = cloudPath && isFile(cloudPath) ? readFileSync(cloudPath, 'utf8') : ''
+
+  // 提交前核对两侧哈希：预览后任一侧变了都必须重新预览，绝不覆盖别人的新改动
+  if (hashPromptText(curLocalRaw) !== body.localHash) {
+    sendJson(res, 409, {
+      ok: false,
+      code: 'stale',
+      error: t('本机 AGENTS.md 在预览后已被修改，本次未写入；请重新生成预览', 'Local AGENTS.md changed since preview; nothing written. Please preview again'),
+    })
+    return
+  }
+  if (hashPromptText(curCloudRaw) !== body.cloudHash) {
+    sendJson(res, 409, {
+      ok: false,
+      code: 'stale',
+      error: t(`仓库里的 ${sourcePath} 在预览后已被修改，本次未写入；请重新生成预览`, `Repo ${sourcePath} changed since preview; nothing written. Please preview again`),
+    })
+    return
+  }
+
+  // 外平台分区文件只作为来源读取，绝不改写对方云端分区；写回仓库时改写到共享根或本平台分区
+  const foreignLaneSource = sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform
+  const repoWriteRel = writeRepo ? (foreignLaneSource ? 'prompt/AGENTS.md' : sourcePath) : ''
+  const repoWriteAbs = writeRepo ? (repo ? repoAbsForPromptRel(repo, repoWriteRel) : '') : ''
+  if (writeRepo && (!repo || !isDir(repo) || !repoWriteAbs)) {
+    throw new Error(t('仓库目录不可用，无法写入仓库工作区的提示词（未改动本机文件）', 'Repo directory is unavailable; local file was not changed'))
+  }
+  const curRepoWriteRaw = repoWriteAbs && isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : ''
+
+  const roots = promptTokenRoots(dshHome, config)
+  let localOut = String(body.mergedText).replace(/\r\n/g, '\n')
+  if (!localOut.endsWith('\n')) localOut += '\n'
+  const localBom = curLocalRaw.startsWith('\uFEFF') ? '\uFEFF' : ''
+  const finalLocalText = localBom + localOut
+
+  // 写回仓库工作区的版本转回占位符（与 capture 入库规则一致，不把本机绝对路径写进仓库）
+  let repoOutText = ''
+  if (writeRepo) {
+    const rawOut = toTokenText(localOut, roots)
+    repoOutText = (curRepoWriteRaw.startsWith('\uFEFF') || curCloudRaw.startsWith('\uFEFF') ? '\uFEFF' : '') + rawOut
+    const vRepo = validatePromptForCommit(repoOutText)
+    if (!vRepo.ok) throw new Error(vRepo.errors.join('；'))
+  }
+
+  // 1) 先备份双方并逐字节校验；备份失败直接中止，不写任何目标文件
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '')
+  let backupDir = join(dshHome, 'backups', `prompt-merge-${stamp}`)
+  let suffix = 0
+  while (existsSync(backupDir)) { suffix += 1; backupDir = join(dshHome, 'backups', `prompt-merge-${stamp}-${suffix}`) }
+  try {
+    mkdirSync(backupDir, { recursive: true })
+    if (curLocalRaw || isFile(localPath)) copyFileSync(localPath, join(backupDir, 'AGENTS.local.before.md'))
+    if (curCloudRaw || isFile(cloudPath)) copyFileSync(cloudPath, join(backupDir, 'AGENTS.source.before.md'))
+    if (writeRepo && repoWriteAbs !== cloudPath && isFile(repoWriteAbs)) {
+      copyFileSync(repoWriteAbs, join(backupDir, 'AGENTS.repo.before.md'))
+    }
+    const bkLocal = join(backupDir, 'AGENTS.local.before.md')
+    if (isFile(localPath) && (!isFile(bkLocal) || hashPromptText(readFileSync(bkLocal, 'utf8')) !== body.localHash)) {
+      throw new Error('本机备份校验失败')
+    }
+    if (isFile(cloudPath)) {
+      const bkCloud = join(backupDir, 'AGENTS.source.before.md')
+      if (!isFile(bkCloud) || hashPromptText(readFileSync(bkCloud, 'utf8')) !== body.cloudHash) {
+        throw new Error('来源备份校验失败')
+      }
+    }
+    writeFileAtomicSync(join(backupDir, 'meta.json'), JSON.stringify({
+      at: new Date().toISOString(), sourcePath, repoWriteRel, localHash: body.localHash, cloudHash: body.cloudHash,
+    }, null, 2) + '\n')
+  } catch (error) {
+    sendJson(res, 500, {
+      ok: false,
+      code: 'backup-failed',
+      error: t(`合并前备份失败，未写入任何目标文件：${(error && error.message) || error}`, `Backup before merge failed; nothing was written: ${(error && error.message) || error}`),
+    })
+    return
+  }
+
+  // 2) 严格原子写（失败绝不直写半截文件）；写仓库失败时回滚本机原文件
+  const written = []
+  try {
+    writePromptAtomicSync(localPath, finalLocalText)
+    written.push('AGENTS.md')
+  } catch (error) {
+    sendJson(res, 500, {
+      ok: false,
+      code: 'write-failed',
+      error: t(`本机 AGENTS.md 写入失败，已保留原文件：${(error && error.message) || error}`, `Failed to write local AGENTS.md (original kept): ${(error && error.message) || error}`),
+      backupDir,
+    })
+    return
+  }
+  if (writeRepo) {
+    try {
+      writePromptAtomicSync(repoWriteAbs, repoOutText)
+      written.push(`repo:${repoWriteRel}`)
+    } catch (error) {
+      let rolledBack = false
+      try {
+        writePromptAtomicSync(localPath, curLocalRaw)
+        rolledBack = readFileSync(localPath, 'utf8') === curLocalRaw
+      } catch { rolledBack = false }
+      sendJson(res, 500, {
+        ok: false,
+        code: 'repo-write-failed',
+        error: rolledBack
+          ? t(`写入仓库副本失败，已回滚本机 AGENTS.md：${(error && error.message) || error}`, `Repo write failed; local AGENTS.md rolled back: ${(error && error.message) || error}`)
+          : t(`写入仓库副本失败，且自动回滚失败，请从备份目录手动恢复：${backupDir}`, `Repo write failed and automatic rollback failed; restore manually from ${backupDir}`),
+        backupDir,
+        rolledBack,
+      })
+      return
+    }
+  }
+
+  // 日常合并只动本机（以及显式勾选的仓库工作区），不篡改已有 git 冲突清单的条目选择——
+  // 冲突清单里的合并请走冲突行的「合并预览」（conflictItemPath 模式），由它写 合并-Merged 副本与 choice='merge'。
+  const conflictResolved = false
+
+  sendJson(res, 200, {
+    ok: true,
+    written,
+    backupDir,
+    repoWriteRel: writeRepo ? repoWriteRel : '',
+    conflictResolved,
+    autoPushed: false,
+  })
+}
+
 async function handleConflict(req, res, config) {
   const dshHome = config?.dshHome || process.env.DSH_HOME || join(homedir(), '.dsh')
   try {
     if (req.method === 'GET') {
       const obj = readConflicts(dshHome)
-      if (!obj) { sendJson(res, 200, { ok: true, exists: false, path: conflictPath(dshHome) }); return }
+      if (!obj) {
+        const repo = resolveRepo(config?.repoPath, dshHome).repo || ''
+        sendJson(res, 200, { ok: true, exists: false, path: conflictPath(dshHome), ...promptMergeCommonInfo(repo, dshHome) })
+        return
+      }
+      const repoForPrompt = String(obj.repo || '') || resolveRepo(config?.repoPath, dshHome).repo || ''
+      const mergeInfo = promptMergeCommonInfo(repoForPrompt, dshHome)
       // 清单坏了也要让面板看见：否则界面显示「没有冲突」，用户以为一切正常
       if (obj.broken) {
         sendJson(res, 200, {
@@ -4658,6 +5074,7 @@ async function handleConflict(req, res, config) {
           error: obj.error,
           path: conflictPath(dshHome),
           at: '', head: '', remoteHead: '', backupDir: '', items: [],
+          ...mergeInfo,
         })
         return
       }
@@ -4683,17 +5100,26 @@ async function handleConflict(req, res, config) {
         remoteHead: obj.remoteHead || '',
         backupDir: obj.backupDir || '',
         items,
+        ...mergeInfo,
       })
       return
     }
     if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'GET/POST only' }); return }
     if (!originAllowed(req)) { sendJson(res, 403, { ok: false, error: 'cross-origin request rejected' }); return }
-    const raw = await readBody(req)
+    const raw = await readBody(req, 4 * 1024 * 1024)
     const body = raw.trim() ? JSON.parse(raw) : {}
     // 重置不需要清单可读：删文件本身幂等，坏清单也得能从面板清掉（以前这里先 throw，界面无法自救）
     if (body.action === 'reset') {
       try { unlinkSync(conflictPath(dshHome)) } catch { }
       sendJson(res, 200, { ok: true, cleared: true })
+      return
+    }
+    if (body.action === 'prompt-preview') {
+      handlePromptPreview(req, res, body, dshHome, config)
+      return
+    }
+    if (body.action === 'prompt-commit') {
+      handlePromptCommit(req, res, body, dshHome, config)
       return
     }
 
@@ -4751,7 +5177,9 @@ async function handleConflict(req, res, config) {
       const c = String((one && one.choice) || '')
       const target = byPath.get(p)
       if (!target) continue
-      target.choice = (c === 'local' || c === 'cloud') ? c : ''
+      if (c === 'local' || c === 'cloud') target.choice = c
+      else if (target.choice !== 'merge') target.choice = ''
+      // 'merge' 只允许由 prompt-commit 写入并落盘合并副本，防止直接伪造 choice='merge' 绕过校验
     }
     const saved = writeConflicts(dshHome, obj)
     const pending = obj.items.filter((it) => !it.choice).length
@@ -4787,8 +5215,14 @@ async function ensurePushAllowed(repo, settings) {
   // 推送的门禁：真仓库直接推；本机还是空的，只有「云端确实没有文件」才能推 —— 那次推送就是初始化推送。
   // 云端已有文件时拒绝，让用户先拉取（否则本机状态会被写进一份已经在用的历史里）。
   // 注意判据是「树里有文件」而不是「有分支」：远端可能只剩一个空分支，那也是空仓库，可以初始化推送。
-  if (repoPhase(repo) === 'ok') return
   const useWebdav = webdavActive(settings)
+  if (repoPhase(repo) === 'ok' && (useWebdav || isGitWorkTreeDir(repo))) return
+  if (repoPhase(repo) === 'unusable') {
+    throw new Error(t(
+      '本机仓库目录里已有其它文件、也不像同步仓库（可能是个人目录）：为防误把个人文件初始化推上去，请换一个空目录',
+      'Repo directory already contains unrelated files and is not a sync repo: refusing to git init / push personal files. Choose an empty directory.',
+    ))
+  }
   const url = useWebdav
     ? normalizeWebdav(settings).url
     : ((await git(repo, ['remote', 'get-url', 'origin'])) || settings.remoteUrl || '')
@@ -4918,8 +5352,8 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
     return { alreadyRunning: true, livePush: { ...autoState.livePush } }
   }
   const reqLang = langStore.getStore() || 'zh'
-  const initPush = repoPhase(repo) !== 'ok'
   const transport = webdavActive(settings) ? 'webdav' : 'git'
+  const initPush = repoPhase(repo) !== 'ok' || (transport === 'git' && !isGitWorkTreeDir(repo))
   const logsDir = join(dshHome, 'logs')
   try { if (!existsSync(logsDir)) mkdirSync(logsDir, { recursive: true }) } catch { }
   const d = new Date()
@@ -4965,7 +5399,10 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
     cmdArgs = [engine, 'push', '-RepoRoot', repo, '-DshHome', dshHome, ...(appRoot ? ['-AppRoot', appRoot] : [])]
   }
 
+  const myRunId = (Number(autoState.livePush && autoState.livePush.runSeq) || 0) + 1
   autoState.livePush = {
+    runId: myRunId,
+    runSeq: myRunId,
     running: true,
     startedAt: Date.now(),
     finishedAt: 0,
@@ -4983,6 +5420,9 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
 
   const tail = []
   let sawFatalOutput = false
+  let liveFinished = false
+  const decOut = new StringDecoder('utf8')
+  const decErr = new StringDecoder('utf8')
   // CLIXML 清洗细节（为什么这样判、踩过什么坑）见 runtime/live-log.mjs 的文件头。
   const extractUsefulText = (raw, fromStderr) => extractLiveLogText(raw, fromStderr)
 
@@ -4994,6 +5434,7 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
   let logTruncated = false
   const recentWritten = []
 
+  const isCurrentRun = () => autoState.livePush.runId === myRunId
   const appendLog = (chunk, fromStderr = false) => {
     const text = extractUsefulText(chunk, fromStderr)
     if (!text.trim()) return
@@ -5026,9 +5467,11 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
         if (!line) continue
         tail.push(line)
         if (tail.length > 50) tail.shift()
-        autoState.livePush.detail = line
-        autoState.livePush.recent = tail.slice(-5)
-        if (/==\s*初始化仓库/.test(line)) {
+        if (isCurrentRun()) {
+          autoState.livePush.detail = line
+          autoState.livePush.recent = tail.slice(-5)
+        }
+        if (isCurrentRun() && /==\s*初始化仓库/.test(line)) {
           autoState.livePush.phase = 'init'
           autoState.livePush.message = t('正在初始化仓库骨架…', 'Initializing repo skeleton…')
         } else if (/==\s*DSH 配置同步\s*\/\s*capture|==\s*抓取|==\s*归档|==\s*工作区|\bcapture\b/i.test(line)) {
@@ -5053,7 +5496,9 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
   }
 
   const finish = (ok, errText, opts = {}) => langStore.run(reqLang, async () => {
-    livePushChild = null
+    // 旧一轮推送被取消但进程延迟退出时，绝不覆盖新一轮的状态，也不清空新一轮的 child 句柄
+    if (!isCurrentRun()) { if (livePushChild === child) livePushChild = null; return }
+    if (livePushChild === child) livePushChild = null
     clearWebdavProbeCache()
     if (ok) {
       try {
@@ -5094,17 +5539,23 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
     }
   })
 
-  const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+  const child = spawn(cmd, cmdArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: gitProbeEnv(settings) })
   livePushChild = child
   livePushCancelled = false
-  child.stdout.on('data', (c) => appendLog(c, false))
-  child.stderr.on('data', (c) => appendLog(c, true))
+  child.stdout.on('data', (c) => appendLog(typeof c === 'string' ? c : decOut.write(c), false))
+  child.stderr.on('data', (c) => appendLog(typeof c === 'string' ? c : decErr.write(c), true))
   child.once('error', (e) => {
+    if (liveFinished) return
+    liveFinished = true
     const msg = String((e && e.message) || e)
     appendLog(`\n[error] ${msg}\n`)
     finish(false, msg)
   })
-  child.once('exit', async (code) => {
+  child.once('close', async (code) => {
+    if (liveFinished) return
+    liveFinished = true
+    appendLog(decOut.end(), false)
+    appendLog(decErr.end(), true)
     // 3 是 capture/apply 的「另一个同步动作正在进行」：什么都没做，但也不是故障。
     // 按失败处理会让面板变红，还会从 tail 里随便挑一行当原因（实测会挑到「接着执行（二选一）」）。
     if (code === 3) { finish(true, null, { skipped: true }); return }
@@ -5115,30 +5566,19 @@ function startLivePush({ repo, dshHome, appRoot, settings }) {
       finish(false, errLine)
       return
     }
-    if (!IS_WIN && !webdavActive(settings)) {
-      try {
-        await git(repo, ['add', '-A'])
-        const st = await git(repo, ['status', '--porcelain'])
-        if (st && st.trim()) {
-          await git(repo, ['commit', '-m', `sync(live): ${stamp}`])
-        }
-        await git(repo, ['push'])
-      } catch (e) {
-        const msg = String((e && e.message) || e)
-        appendLog(`\n[git push error] ${msg}\n`)
-        finish(false, msg)
-        return
-      }
-    }
+    // 注意：Node 引擎 push 内部已经完成 git add/commit/push（或 WebDAV upload），
+    // 这里绝不再补跑一遍 git push（旧代码会重复推送，且宿主 git() 失败只返回 null 不抛错，造成假成功）。
     if (!IS_WIN) {
       try {
         const head = (await git(repo, ['log', '-1', '--format=%h'])) || ''
-        writeFileAtomicSync(join(dshHome, STATE_NAME), JSON.stringify({
-          lastSyncAt: new Date().toISOString(),
-          mode: 'push',
-          repo,
-          head: head.trim(),
-        }, null, 2) + '\n')
+        if (head.trim()) {
+          writeFileAtomicSync(join(dshHome, STATE_NAME), JSON.stringify({
+            lastSyncAt: new Date().toISOString(),
+            mode: 'push',
+            repo,
+            head: head.trim(),
+          }, null, 2) + '\n')
+        }
       } catch { }
     }
     finish(true, '')
@@ -5263,10 +5703,11 @@ async function handleAuto(req, res, config) {
     if (action === 'pull-now' || action === 'push-now') {
       const mode = action === 'pull-now' ? 'pull' : 'push'
       if (mode === 'push' && repoPhase(repo) !== 'ok') await ensurePushAllowed(repo, settings)
+      if (mode === 'push' && !webdavActive(settings) && repoPhase(repo) === 'ok' && !isGitWorkTreeDir(repo)) await ensurePushAllowed(repo, settings)
       // 拉取/推送做完都把客户端拉回来（用户要求"完成后自动启动 dsh"），仍受 autoRestart 开关约束
       const restart = body.restart !== false && settings.autoRestart !== false
       const closeNow = body.closeNow !== false
-      const started = await spawnWatcher({ mode, repo, appRoot, dshHome, restart, closeRequested: closeNow })
+      const started = await spawnWatcher({ mode, repo, appRoot, dshHome, restart, closeRequested: closeNow, manual: true })
       if (!started.ok) throw new Error(started.error)
       autoState.pending = { mode, at: Date.now(), restart, watcherPid: started.pid, closeRequested: false }
       autoState.pullPrompt = null
@@ -5543,6 +5984,17 @@ async function handlePrepare(req, res, config) {
     }
     const repoReady = isRepoDir(repo)
     const phase = repoPhase(repo)
+    // 非空但装着无关个人文件/目录的目录绝不生成推送/拉取脚本去 git init（防初始化误传个人文件）
+    if (phase === 'unusable' && action !== 'restore' && action !== 'restore-backup') {
+      sendJson(res, 400, {
+        ok: false,
+        error: t(
+          '这个仓库目录里有其它文件、也不像同步仓库（可能是个人目录）：请先换空目录或清理后再生成推送/拉取脚本',
+          'Repo directory contains unrelated files and is not a sync repo. Choose an empty directory or clean it first.',
+        ),
+      })
+      return
+    }
     // 本机还没内容时，先问一次云端：云端也空 = 只能「初始化推送」，云端有内容 = 只能拉取。
     // 一次请求算清楚，下面 push 门禁、all 的脚本组合、bootstrap 说明都用这同一个答案。
     // 判据是「云端分支树里有没有文件」——远端只剩空分支时也算空仓库（历史被删空就是这个样子）。
@@ -5652,6 +6104,16 @@ async function handlePrepare(req, res, config) {
     if (action === 'all') {
       // 脚本怎么组合，跟门禁同一套口径：真仓库全给；两边都空只给「推送（初始化）+ 还原」；
       // 本机空云端有内容只给「拉取 + 还原」。面板上的「一键生成」按同一份规则显示按钮文案。
+      if (phase !== 'ok' && remoteFilesForPrepare === null) {
+        sendJson(res, 400, {
+          ok: false,
+          error: t(
+            '连不上云端仓库，无法确定该生成拉取还是初始化推送脚本：请先确认地址与网络后再试',
+            'Cannot reach the cloud repo, so pull vs initialize-push scripts cannot be chosen safely. Check URL and network first.',
+          ),
+        })
+        return
+      }
       const wanted = phase === 'ok' ? ['push', 'pull', 'restore']
         : (cloudEmptyForPrepare ? ['push', 'restore'] : ['pull', 'restore'])
       const skipped = phase === 'ok' ? [] : (cloudEmptyForPrepare ? ['pull'] : ['push'])

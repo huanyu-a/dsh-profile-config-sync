@@ -12,10 +12,11 @@
 //   platformFamily    产出这份契约的平台族（windows / posix）
 //   os / arch         产出机器的操作系统 / 架构
 //
-// 契约记录这份启动配置的来源，不是安装插件的版本上限。跨版本/未知版本时仍可拉取，
-// 但保留目标机的启动配置；单按包名过滤实验包并不能保证旧补丁或依赖在新宿主可用。
+// 契约记录这份启动配置的来源，不是安装插件的版本上限。跨版本/未知版本时仍可拉取：
+// 同平台保留目标机的启动配置；另一套系统的配置先按 runtime/porting.mjs 的规则移植合并。
+// 单按包名过滤实验包并不能保证旧补丁或依赖在新宿主可用。
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** 契约文件在仓库里的位置（相对仓库根）。 */
@@ -29,9 +30,8 @@ export function contractPath(repoRoot) {
 /**
  * 读契约。不存在或坏掉返回 null（调用方据此跳过校验，而不是拒绝同步）。
  *
- * 0.6.49 起契约按平台分开存（`profile/<平台>/host-contract.json`），根目录那份是老客户端写的。
- * 先读本平台分区，没有再回落到根目录 —— 否则 macOS 上读到的是 Windows 那份不完整契约，
- * 面板会误报「契约缺失 / 平台不明」。
+ * 云端只有一份共享契约 `profile/host-contract.json`；旧版 `profile/<平台>/host-contract.json`
+ * 只在迁移期兼容读取（由 profileSnapshot 选出与启动配置同源的那份，再传 platform 读）。
  */
 export function readContract(repoRoot, platform = '', { fallbackToRoot = true } = {}) {
   try {
@@ -62,16 +62,29 @@ export function readContract(repoRoot, platform = '', { fallbackToRoot = true } 
 }
 
 /**
- * 契约必须和被选择的启动配置来自同一个分区。某个平台只有契约或提示词时，
- * 不能因此用它的版本去给另一分区的 package.json/补丁背书。
+ * 启动配置快照：云端同一个文件只保留一份（`profile/package.json` 等共享根布局）。
+ * 旧版本会按平台分区写到 `profile/<platform>/`，读取时仍兼容：
+ * 根目录与平台分区同时存在时取最后修改时间更新的一份（迁移期两者可能并存）；
+ * 时间相同或只有根目录时以共享根为准。契约始终随选中的那份配置一起读。
  */
+function _profileDirStamp(dir) {
+  let max = 0
+  for (const leaf of ['package.json', 'cordis.patch.yml', 'host-contract.json']) {
+    try { max = Math.max(max, statSync(join(dir, leaf)).mtimeMs) } catch { /* 缺文件不算 */ }
+  }
+  return max
+}
+
 export function profileSnapshot(repoRoot, platform = '') {
   if (!repoRoot) return { dir: '', contract: null }
+  const root = join(repoRoot, 'profile')
   const lane = platform && join(repoRoot, 'profile', platform)
-  if (lane && existsSync(join(lane, 'package.json'))) {
+  const hasRoot = existsSync(join(root, 'package.json'))
+  const hasLane = Boolean(lane && existsSync(join(lane, 'package.json')))
+  if (hasLane && (!hasRoot || _profileDirStamp(lane) > _profileDirStamp(root))) {
     return { dir: lane, contract: readContract(repoRoot, platform, { fallbackToRoot: false }) }
   }
-  return { dir: join(repoRoot, 'profile'), contract: readContract(repoRoot) }
+  return { dir: root, contract: readContract(repoRoot) }
 }
 
 /** 用产出快照的宿主版本原样记录，包括预发布号；不再取仓库里的最大版本。 */

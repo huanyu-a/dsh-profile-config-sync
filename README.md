@@ -65,7 +65,9 @@ DSH 的配置散在 `~/.dsh` 的十几处：profile、全局提示、Skills、Ag
 | 插件市场 | 客户端「插件市场 → 发现」搜「配置备份与同步」（`market-index.json` 登记的 `source.type` 是 `npm`，装的就是 registry 上的在线版） |
 | 离线 tgz | `pnpm add ./dsh-profile-config-sync-<版本>.tgz`（内网机器用这个） |
 
-**发布状态**：`v0.9.1`（修复 issue #30 scoped 包误判 + 打包宿主内置 bundle 体检 + 适配 DSH 0.3.0-rc.3）已发布；`v0.9.0`（适配 DSH 0.3.0-rc.1 + 跨版本启动配置保护 + 会话日志护栏）；`v0.8.5` 修检查更新回归 + 更新后清理临时文件；`v0.8.4` 上传失败报原因 + 排队状态自愈 + 老客户端更新清单；`v0.8.3` 后台推送可叫停；`v0.8.2` 被占用文件不再中断推送；`v0.8.1` 模型共享补齐 PowerShell 侧；`v0.8.0` 模型配置跨机器共享（Node 侧）；`v0.7.6` 关掉开关后不再自动推拉；`v0.7.5` deleteCloud 跨引擎对齐 + 单项排除清旧副本；`v0.7.4` 反馈列表读全 + 根外路径体检剥注释；`v0.7.2` 工作区登记表双入口守护 + dry-run 计划修正；`v0.7.1` 修 Windows 自更新必失败；`v0.7.0` macOS 全面可用 + 平台分区。npm 同名包同步（`npm i dsh-profile-config-sync`）。多端测试安装：`pnpm add dsh-profile-config-sync@0.9.1`。
+**发布状态**：`v0.9.1`（修复 issue #30 scoped 包误判 + 打包宿主内置 bundle 体检 + 适配 DSH 0.3.0-rc.3）已发布；未发布的当前工作树已适配并实测最新 DSH 0.3.0-rc.5，并处理了最新 issue #33/#34/#35（详见下文）；`v0.9.0`（适配 DSH 0.3.0-rc.1 + 跨版本启动配置保护 + 会话日志护栏）；`v0.8.5` 修检查更新回归 + 更新后清理临时文件；`v0.8.4` 上传失败报原因 + 排队状态自愈 + 老客户端更新清单；`v0.8.3` 后台推送可叫停；`v0.8.2` 被占用文件不再中断推送；`v0.8.1` 模型共享补齐 PowerShell 侧；`v0.8.0` 模型配置跨机器共享（Node 侧）；`v0.7.6` 关掉开关后不再自动推拉；`v0.7.5` deleteCloud 跨引擎对齐 + 单项排除清旧副本；`v0.7.4` 反馈列表读全 + 根外路径体检剥注释；`v0.7.2` 工作区登记表双入口守护 + dry-run 计划修正；`v0.7.1` 修 Windows 自更新必失败；`v0.7.0` macOS 全面可用 + 平台分区。npm 同名包同步（`npm i dsh-profile-config-sync`）。多端测试安装：`pnpm add dsh-profile-config-sync@0.9.1`。
+
+> **未发布（进行中）**：当前 `fix/macos-support` 分支上的「云端单份共享备份 + 拉取时跨平台移植合并」尚未发布——`package.json` / `release-notes.json` 的版本号仍是已发布的 `0.9.1`，npm 最新版也仍是 `0.9.1`。新行为已在隔离副本和当前 Mac 本机的真实 profile 上验证应用（有备份），尚未发布；正式发布与版本号变更待后续统一处理。当前工作树也已适配并实测最新 DSH `0.3.0-rc.5`，新增跨平台安全恢复与 AGENTS.md 显式合并预览工具（见下方 rc.5 核对结果与「同步冲突」）。
 
 要正式发布时（需要有权限的账号，我不会擅自 push）：
 
@@ -108,22 +110,57 @@ handler 之前完成认证，并把已认证的 owner Peer 作为第三个参数
 - **平台差异以面板 supported 状态为准**：当前三端引擎都覆盖 12 组；个别平台特有源若不可用，面板会标 unsupported，不会假装同步。
 - **浏览器剖面永不入库**：`browser-profiles` / `Login Data` / `Cookies` 等路径段三处硬拦（见[插件数据](#plugindata)）。
 - **`$DSH_HOME/cordis.patch.yml` 不在同步范围**：DSH 允许在 profile 补丁之外再用 home 级 `cordis.patch.yml` 覆盖配置（`ui-cua.enabled`、`offerSkill` 等也常写在这里）。这个文件目前不抓不还原；写在这里的开关只在本机生效，换机不会带走。
-- **自动电脑操作开关按平台分区**：`ui-cua` 行随平台分区同步（Windows 为 `profile/cordis.patch.yml`，macOS / Linux 为 `profile/<平台>/cordis.patch.yml`），同平台多机生效，macOS 与 Windows 之间不共享（`cua-*` 提供方行同样留在平台分区）。
+- **跨平台移植合并只在 Node 引擎侧完整实现**：macOS / Linux 拉取另一套系统上传的启动配置时逐条翻译/过滤；Windows（PowerShell）直接读写共享根并展开占位符，不对来自 macOS 的路径逐条翻译。自动电脑操作开关（`ui-cua` 行与 `cua-*` 提供方行）和模型（`profile/models.yml`）都随共享配置走，不再按平台分区；跨平台拉取时路径在本机找不到、或对应插件本机没装的机器条目会保留本机版本或跳过（`skippedByScope` 有说明），不会把对方的可执行体路径原样套进来。Windows PowerShell 遇到契约标记为另一套系统的配置时会保留本机启动配置（仍同步共享模型与提示词），不直接覆盖。
+- **同平台版本漂移仍保留本机启动配置**：bundle 清单、cordis 补丁、依赖与 lock 都不动；但模型列表在两端都照常按共享 `profile/models.yml` 更新。跨平台拉取（Node 侧）才按移植合并应用启动包与机器补丁。
+- **`presets` 组只留档旧 `.agent-presets` 目录**：DSH 0.3 起宿主已不再读取 `~/.dsh/.agent-presets`（官方文档 `compositions.md` 明确写明）。现行 Agent 预设是 `cordis.patch.yml` 中的 `preset-*` 声明行（随 `profile` 组同步）与预设 bundle 包（随 `package.json` 依赖/bundles 同步）；`presets` 组保留仅作旧目录备份归档，面板说明已注明。
+- **`prompt-inject.md` 为旧版遗留项**：0.3.x 宿主已不再读取 `$DSH_HOME/prompt-inject.md`（只读 `AGENTS.md` 等）；插件仅在本机存在该文件时备份它，不作为生效提示。
 - **内置 `computer-use` 技能优先于用户目录同名技能**：DSH 0.3.0-rc.2 起（0.3.0-rc.3 仍如此），启用原生电脑操作时安装包内置的 `computer-use` 会遮蔽 `~/.dsh/skills/computer-use`（项目内同名 skill 仍优先）。插件仍原样镜像用户 skills 目录；要保留自定义版本请用项目级 skill，或在 CUA provider 行设 `offerSkill: false`。
 
 ## 跨 DSH 版本升级
 
-`profile/host-contract.json`（Windows 根契约）或 `profile/<平台>/host-contract.json`（Node 引擎按平台分区）
+云端只有一份共享契约 `profile/host-contract.json`（旧版 `profile/<平台>/host-contract.json` 仅在迁移期兼容读取），
 只记录「这份启动配置由哪个宿主版本、哪个平台写出」，不表示插件只能装在那个版本上。
-拉取时：
+拉取时先看配置是否来自另一套系统，再看版本：
 
-- **版本一致**：按原来的语义应用 profile 配置。
-- **版本不同**：保留本机的 bundle 清单、cordis 补丁、模型配置、`pnpm-lock.yaml` / 依赖与 `cordis.yml`；
-  仓库里的启动配置只暂存到 `~/.dsh/profile-from-cloud/raw/` 供人工比对。Skills、全局提示、预设等可移植内容继续同步。
-- **旧仓库没有可用契约**：同样保留本机启动配置，仓库里的启动文件只暂存供人工比对；可移植内容继续同步，历史会话另由会话日志护栏保护。
+- **同平台、版本一致**：按原来的语义应用启动配置——`profile/cordis.patch.yml` 的机器条目取共享根那份，模型条目整段取共享 `profile/models.yml`（共享区缺失时保留本机模型条目）；全局提示取共享 `prompt/AGENTS.md`。Skills、全局提示、预设等可移植内容继续同步。
+- **同平台、版本不同**：保留本机的 bundle 清单、cordis 补丁、模型配置、`pnpm-lock.yaml` / 依赖与 `cordis.yml`；
+  仓库里的启动配置只暂存到 `~/.dsh/profile-from-cloud/raw/` 供人工比对。同平台版本漂移时，模型列表仍按共享 `profile/models.yml` 更新；其它启动配置（bundle/补丁/依赖/lock）保留本机。Skills、全局提示、预设等可移植内容继续同步。
+- **跨平台（外来配置，Node 侧）**：不再只暂存，按本机移植合并**应用**：
+  - `package.json`：本机优先合并并补上对方多出来的依赖；新增依赖由客户端自带 `pnpm install` 安装，失败回滚 `package.json` 并报错；本机不存在的本地 `link:` / `file:` 依赖丢弃并说明。
+  - `cordis.patch.yml`：逐条翻译/过滤；能翻译且本机有对应内置或已装插件的条目覆盖/新增，路径在本机找不到或对应插件本机没装的条目保留本机版本或跳过，并在 `skippedByScope` 说明。模型条目用共享 `profile/models.yml` 整段应用。
+  - `AGENTS.md`：按本机路径翻译后应用（覆盖前备份，翻译后的留档在 `~/.dsh/prompt-from-cloud/AGENTS.md`）。Windows 与 macOS 共用 `prompt/AGENTS.md`，双向互拉。
+  - 其余启动文件（`pnpm-workspace.yaml` / `cordis.yml`）的翻译版留在 `profile-from-cloud/`，原始启动文件留档 `profile-from-cloud/raw/` 供比对；工作区登记表翻译后按 id 合并。
+- **旧仓库没有可用契约**：同平台时仍保留本机启动配置，仓库里的启动文件只暂存供人工比对；若识别为另一套系统的配置，则按上面的跨平台移植合并处理（Node 侧）。可移植内容继续同步，历史会话另由会话日志护栏保护。
+
+**旧平台分区只读兼容与迁移**：旧版按平台分区的 `profile/<平台>/`、`prompt/<平台>/AGENTS.md`、`settings/<平台>/<laned>` 仍可读；与共享根并存时取修改时间更新的一份（时间相同偏向共享根，启动配置与契约始终同源）。首次 capture 写出共享根布局后清理旧分区，并把云端旧路径加入删除队列，下次推送清理（不会先删后写丢数据）。
 
 这套策略不会假装「删掉几个实验性 bundle 就跨版本兼容」：宿主内置服务、旧补丁和 lockfile 仍可能不匹配，
-因此跨版本时宁可少覆盖启动配置。插件通过能力检测使用公开 API，但**不能保证 DSH 未来所有破坏性改动都无需更新插件**。
+因此同平台跨版本时宁可少覆盖启动配置。插件通过能力检测使用公开 API，但**不能保证 DSH 未来所有破坏性改动都无需更新插件**。
+
+### 0.3.0-rc.5 核对结果（2026-12-23）
+
+本机 Desktop 已更新到 DSH **0.3.0-rc.5**（Electron 44.11.5），npm/GitHub 最新 release 也是 `0.3.0-rc.5`（2026-12-23 发布）。release 说明只有两条：pwsh 工具支持省略 `description` 参数、前台命令超时转后台的状态显示优化。核对 rc.4 → rc.5 的 14 个宿主包：
+
+- 13 个包（`dsh-app-boot`、`dsh-plugin-manager`、`dsh-host-webserver`、`dsh-web-app`、`dsh-base`、`dsh-official-bundles`、`dsh-session-persistence-sqlite`、`dsh-cordis-host-runner`、`dsh-client-ui-plugin-manager`、`dsh-pwsh-local`、`dsh-tool-bash`、`dsh-jobs-local`、`dsh-tool-jobs`）的 `lib/` 运行时文件 **0 变化**；唯一改动的 `dsh-tool-pwsh` 和另一条对应的 `dsh-client-ui-tool` 均不被本插件引用。
+- 在真实 rc.5 宿主上实测：`Runtime.getVersion()` 返回 `0.3.0-rc.5`；客户端侧栏 `config-sync` 为 active；13 条 `/config-sync/*` 路由在无凭据请求下全部返回 401（`unauthorized` 纯文本、`Cache-Control: no-store`），伪造路径返回 404；上游 `loadProfileDirectory` 加载 22 个 profile bundle 时 `skippedBundles: []`；顶层 `engines.dsh: ">=0.2.2-rc.5"` 通过宿主 `evaluatePluginCompatibility`（`includePrerelease: true`），无需 `compatibility.json` 豁免。
+- 数据与存储兼容：会话日志仍是 V4（`SESSION_FORMAT_VERSION = 4`、`session.v4.jsonl.zstd`，无 v4→v5 迁移；`session-log-guard` 实测现役 rc.5 日志 `ok:true, gaps:0`）；`session.lock` 是 0 字节内核文件锁目标（双向跳过）；`session_projcache` 路径与 `version:7` 记录结构不变；`storages/workspace.json` 结构不变；`settings.yaml` 已被宿主移除（配置持久化在 `cordis.patch.yml`，已由 profile 组备份）。
+- 宿主两处非 rc.5 新增的模型演进已如实标注在面板「同步内容」说明中：`.agent-presets` 与 `prompt-inject.md` 在现行宿主已不再读取（见「已知限制」）。
+- 自检夹具中的宿主版本已更新为 `0.3.0-rc.5`。`engines.dsh` 下限仍为 `>=0.2.2-rc.5`（刻意不写 `^0.3.0-rc.5`）。
+
+### 0.3.0-rc.4 核对结果（2026-12-20）
+
+npm 最新 `@deepseek-ai/dsh@0.3.0-rc.4`（2026-12-17 发布）已核对：release 说明只列出 Bash 工具
+`description` 参数的兼容性优化；rc.3→rc.4 对比仅 4 个提交，主要是 Bash 参数兼容和 release 同步。
+插件用到的宿主接口包（`dsh-app-boot`、`dsh-plugin-manager`、`dsh-host-webserver`、`dsh-web-app`、
+`dsh-base`、`dsh-official-bundles`、`dsh-session-persistence-sqlite`、`dsh-cordis-host-runner`、
+`dsh-client-ui-plugin-manager`）从 rc.3 到 rc.4 只有 `package.json` 的版本号/依赖版本号变化，`lib` 代码未变；
+升级指南也未新增 rc.3→rc.4 的条目。因此插件接口无需改动：自检夹具的宿主版本已更新为 rc.4，
+issue #30 的 scoped 依赖 / bundle 体检回归继续通过。本机已更新到 DSH 0.3.0-rc.4（Electron 44.11.5、
+Desktop profile）并实测：客户端侧栏 `sidebar.panellist` 中 `dsh-profile-config-sync` 的 `config-sync` 项为 active；
+无凭据请求 `/config-sync/status`、`/config-sync/scope` 返回 401（不存在的 `/config-sync/nonexistent-xyz` 返回 404），
+说明路由已注册且鉴权生效；用安装版 0.9.1 的 `missingDeps` / `unresolvedBundles` 对真实 rc.4 宿主检查，
+11 个依赖、22 个 bundle 均无缺失（`missing=[]`、`unresolved=[]`），issue #30 的修复在 rc.4 上仍有效。
+兼容下限仍为 `>=0.2.2-rc.5`。
 
 ### 0.3.0-rc.3 核对结果（2026-12-16）
 
@@ -156,14 +193,14 @@ handler 之前完成认证，并把已认证的 owner Peer 作为第三个参数
 源机器 A ──────────────────────► 远端（Gitee / GitHub / 自建） ──────► 目标机器 B
 1 装插件（tgz 或市场）                                              1 装客户端并启动一次（最好同版本）
 2 面板填 本机仓库 + 云端地址                                        2 装插件，填同一对本机仓库 + 云端地址
-3 点「初始化推送」                                                 3 点「拉取」（同版本覆盖启动配置；跨版本保留本机）
+3 点「初始化推送」                                                 3 点「拉取」（同平台同版本覆盖启动配置；同平台跨版本保留本机；跨平台移植合并）
 ```
 
 **前置条件**（缺一项就卡住）：
 
 | 项 | 要求 | 不满足时 |
 |---|---|---|
-| 客户端版本 | 推荐**同版本**（`profile\host-contract.json` 记录产出版本） | 版本不同时拉取保留本机启动配置，继续同步可移植内容（不再强铺旧 profile） |
+| 客户端版本 | 推荐**同版本**（共享 `profile/host-contract.json` 记录产出版本） | 同平台版本不同时保留本机启动配置（两端模型列表仍按共享 models 更新），继续同步可移植内容；跨平台拉取按本机移植合并启动配置（Node 侧） |
 | 目标机器 `.dsh` | 至少启动过一次客户端 | `[X] 目标 profile 不存在`，拉取直接退出 |
 | 内置运行时 | `<AppRoot>\node.exe` 或客户端本体 | `本机没有可用的内置运行时` → 会话 cwd 改不了，**会话列表是空的** |
 | git | 两端都装 | `找不到 git.exe` |
@@ -196,7 +233,7 @@ pwsh -File runtime\sync.ps1 pull   -RepoRoot <仓库目录> -DshHome <~\.dsh> -A
 - **标题行**：`配置备份与同步　本机 [一致/待推送/待拉取/有问题]　云端 [一致/不一致/待拉取]`。云端全自动（挂载查一次、之后每 2 分钟复查）。
 - **元信息行**：`app 版本 / Electron 版本 · 分支 @ 短 HEAD`。
 - **指标条**：`本机 / 契约`、`bundle`、`依赖`、`备份快照`、`上次同步`（`(+N)` = 之后又写入几个文件）；有事才出现「待办」。
-- **分区**：概览 → 本机路径（默认整块不显示，点标题行按钮展开，有告警时变橙带数字）→ 同步冲突（真有冲突才出现）→ 同步目标 → 自动化与插件更新 → 退出后执行 → 还原备份 → 同步内容 → 问题反馈。
+- **分区**：概览 → 同步冲突（真有冲突才出现，AGENTS.md 行带「合并预览」）→ 本机路径（默认折叠，有告警时展开并变橙）→ 同步目标 → 跨端状态（含 AGENTS.md 显式合并工具卡）→ 自动化 → 生成脚本 → 还原备份 → 同步内容 → 插件数据 → 工作区显示 → 问题反馈。
 - **「待推送」不只看 git**：`git status` 干净时新会话可能还没 capture。`status` 按 mtime 比对 capture 真正会抓的 12 组，晚于上次同步的计入；取消勾选的组不计入。上限 20000 文件 / 1.5 秒，便宜的配置类先扫、贵的后扫。
 - **「待拉取」= 本机仓库还是空目录**（不报异常，橙色徽标）。上次自动同步的结果若在 15 分钟内，启动时会弹一条 5 秒浮层，同一份结果只弹一次。
 - **统一交互**：所有卡片先只读，点「修改」才解锁，改完「保存」生效。没配过的卡强制停在编辑态。
@@ -302,10 +339,36 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 拉取被本机文件挡住（同路径两边内容不同）时 git 会整批 `Aborting`。**不 reset**：
 
 1. `sync.ps1 pull` 先 `git fetch` 判快进，再算交集（`git diff --name-only HEAD origin/x` ∩ 本机未入库/已修改）。命中就**逐文件两边都备份**、写 `~\.dsh\sync-conflicts.json`，`exit 6` 停下——仓库与配置都不动，HEAD 不回滚。备份在 `backups\conflict-<时间>-拉取冲突-Pull-conflict\`：`本机-Local\`、`云端-Cloud\`、`说明-README.txt`、`清单-Conflicts.json`；任一侧字节数对不上就标未备份、按钮置灰。
-2. 重启客户端后面板出现「同步冲突」卡：一行一个文件，点行展开两侧预览，每行「用本机 / 用云端」，底部「全部用本机 / 全部用云端」，还能单独「还原本机副本 / 还原云端副本」（不动 git 历史）。
-3. 选完点「立即拉取」：`用云端` 的删掉工作区副本、`用本机` 的也先删（让 git 快进），快进后再把 `用本机` 的从备份写回，变成一次本地改动，下次推送带上。
+2. 重启客户端后面板出现「同步冲突」卡：一行一个文件，点行展开两侧预览，每行「用本机 / 用云端」（AGENTS.md 多一个「合并预览」），底部「全部用本机 / 全部用云端」，还能单独「还原本机副本 / 还原云端副本」（不动 git 历史）。
+3. 选完点「立即拉取」：`用云端` 的删掉工作区副本、`用本机` / `合并` 的也先删（让 git 快进），快进后再把 `用本机` 或「合并结果」写回工作区，变成一次本地改动，下次正常推送带上（**不会自动推送**）。
 
-粒度只有「逐项 用本机 / 用云端」+「单项从备份还原」，不做预览内编辑或手工合并。
+**AGENTS.md 显式合并（issue #35）**：普通文件仍只支持「用本机 / 用云端 / 从备份还原」；只有 `AGENTS.md` 提供显式合并，且绝不自动合并：
+
+- **两个入口**：① git 拉取冲突行里的「合并预览」按钮（合并冲突时备份的本机/云端完整副本，确认后写入 `合并-Merged/` 并把该项选择设为 `merge`，下次「立即拉取」由 `sync.ps1` 原子落地）；②「跨端状态」区常驻的「AGENTS.md 提示词合并（跨平台）」卡（无冲突、WebDAV 模式也能随时打开，合并本机 `~/.dsh/AGENTS.md` 与仓库 `prompt/AGENTS.md` 或指定分区提示）。
+- **合并规则**（`runtime/prompt-merge.mjs`）：有可信共同基线（传入 `baseText`）时走 diff3 三方合并，两侧非重叠修改自动合并；没有共同基线时走双边 LCS 差异审阅，每个差异块都必须人工选择「本机 / 云端 / 两边保留」。**绝不把两份全文盲拼起来，也不猜测删除。** 冲突未全部解决时接口返回的 `mergedText` 恒为空串，从结构上杜绝把半截合并稿或冲突标记写进生效文件。
+- **安全护栏**：预览零写入；确认提交前重新校验预览时的本机与来源文件 SHA-256（不一致返回 409 要求重新预览）；校验不含 `<<<<<<<`/`>>>>>>>` 冲突标记；先备份双方原始文件并核对备份哈希（备份失败中止，不写目标）；再用严格原子写（同目录临时文件 + `rename` 重试，失败绝不退回直写；写仓库失败自动回滚本机原文件）；外平台分区文件只作为来源读取，不改写对方分区（写仓库工作区时落到共享根 `prompt/AGENTS.md` 并转回占位符）。
+- **与共享根布局的关系**：按本插件现行设计，日常同步的共享 `prompt/AGENTS.md` 仍是一份（拉取展开/翻译后应用、写前留底）；「显式合并」是用户想手动挑选两侧段落合成一份时的工具，不改变日常默认语义。
+
+**跨平台安全恢复（issue #33 阶段一 / #34）**：`apply.ps1` 与 Node `apply` 现在共用同一套保护原则：
+
+- **不再因缺根目录 `profile/package.json` 整次中止**：按「共享根 → 本平台旧分区（如 `profile/win32`）→ 外平台旧分区（`darwin`/`linux`）」选出来源目录 `$ProfileSourceDir`，package、lock、机器补丁、契约一律从**同一个来源目录**读取，不跨分区拼文件；仓库完全缺 `package.json`、外平台 lane-only 快照、契约 JSON 损坏时都保留本机启动配置并暂存原始文件到 `profile-from-cloud/raw/`，继续按 scope 同步提示词、Skills、预设等可移植项。
+- **保留本机启动配置时真正不动依赖环境**：跳过 `pnpm install`、本地 link 部署与孤儿 junction 清理，也不再因本机原有 bundle 解析问题触发 `Die`；共享 `profile/models.yml` 仍照常更新模型段（为空或含未确认占位符时保留本机模型）。
+- **外平台分区提示的保护**：只有当仓库没有共享根提示、也没有本平台提示时才读外平台 `prompt/<os>/AGENTS.md`：翻译可确认路径后写入 `prompt-from-cloud/AGENTS.md`，仅在本机提示为空或上次由插件导入时直接落地；本机已有手写提示则保留本机并明确报告「两份尚未合并，可在面板预览合并」。共享根 `prompt/AGENTS.md` 按正常共享规则应用（含 Windows 侧占位符展开与 `D:\...`/`/Users/...` 根检查）。
+- **诚实报告全部/部分应用**：两端都写 `<DshHome>/apply-last-result.json`（`status: 'full' | 'partial'` 与原因），未恢复项在日志中写清「保留本机 / 暂存待审阅」，不谎报「全部恢复」。`dryRun` 零写入，重复 apply 幂等。
+
+### macOS / Linux 初始化推送、首次拉取与手动退出后同步修复（吸收 PR #31 议题，自主实现）
+
+针对 PR #31 提到的场景在 macOS 上的实测缺陷做了独立实现与加固（**未直接合入 PR #31**，原因见其自身的非空目录泄露风险与 `--force-with-lease` `stale info` 缺陷）：
+
+- **初始化推送不再先 `capture` 后建 git**：引擎 `push`（git 模式）在 `capture` 之前完成目录安全门禁、远端探测、建 `.git`、绑 `origin`；`isRepoDir`/`repoPhase` 与 `ensurePushAllowed` 在 git 模式下要求存在真实 `.git` 工作树，不再把失败残留的目录误判成健康 git 仓库。
+- **严格防误传个人文件**：非 git 目录初始化前递归检查顶层已存在内容，只允许隐藏项、`同步-*.cmd/.sh` 与已知同步执行体文件（白名单子目录如 `settings/` 里夹带私有文件也拒绝）；`push-live` 与 `prepare` 对 `unusable` 目录直接 400；本机已有未提交新仓库（包括手工 `git init` 无 commit）遇非空远端一律在 `capture` 与 `git commit` 之前拒绝（远端按**分支树文件数**判空，「有分支但空树」按空仓库处理并用显式 `--force-with-lease=refs/heads/<b>:<oid>` 推送）。`push` 推送显式 `HEAD:refs/heads/<branch>`（或租约形式），推送失败区分「远端有新提交需先拉取」与「网络/认证错误」。
+- **全新空目录首次拉取可用**：引擎 `pull` 对非 git 空目录先安全 `git init` + 绑 `origin`，再走 `bootstrapRepo`（ls-remote `--symref` 探测默认分支、fetch、checkout `--track`；远端 HEAD 指向未出生分支时回退实际存在的分支）。
+- **远端探测与缓存一致**：`remoteFileCount` 不再 `fetch 'HEAD'`（避免 unborn `master` 误报连不上），按 `ls-remote --symref` 得到的实际分支用显式 refspec 浅取数树文件；推送成功与保存设置时同时清理 git 与 WebDAV 探测缓存；`prepare('all')` 在连不上远端时同样返回 400。
+- **手动「立即推送/拉取（退出后执行）」不再被 `autoPush`/`autoPull` 开关误拦**：面板手动排队的 watcher 带 `-Manual`，`post-exit.mjs` 与 `post-exit.ps1`（含 Phase=wait → run 参数转发）对 `-Manual` 跳过自动开关二次闸；自动排队的 watcher 不带 `-Manual`，第二道闸照常生效。手动 watcher 不会复用旧的自动 watcher，返回真实 `child.pid` 写入锁文件与 `pending.watcherPid`。
+- **在线推送日志与收尾**：`startLivePush` 用 `StringDecoder` 解码多字节 UTF-8 分片、监听 `'close'` 保证 flush、防 `'error'`+`'close'` 双完成、带 `sshKey`/`core.sshCommand` 对应的 `gitProbeEnv`，并删除子进程结束后重复执行 `git push` 的旧兜底（旧代码会把引擎已推送的仓库再 push 一遍，且宿主 `git()` 失败不抛异常导致假绿）。
+- **仓库跨平台骨架与本地脚本隔离**：`ensureRepoRunner` 现在同时写 Node 引擎依赖模块、6 份 `.ps1` 执行体与 `tools/` 护栏脚本，Mac 初始化推送的仓库被 Windows 拉下后也能直接用 PowerShell 引擎；本机生成的 `同步-*.sh` / `同步-*.cmd` 写进 `.git/info/exclude`，不会带着本机绝对路径被 `git add -A` 推到远端。
+- **占位符待确认与根外路径报告闭环**：Node `apply` 把因未确认 `{{ROOT:*}}` 等占位符而跳过的文件写进 `config-sync-pending-paths.json`（无待确认项时清理旧文件）并把恢复结果标为 `partial`，面板「本机路径」与标题告警据此显示 `missing`；`apply` 后还在接收机本地扫描快照里的根外绝对路径生成 `config-sync-absolute-paths.json`（不写进 git 仓库），闭环跨机路径推荐提示；`restore` 改用 `readSyncRoots` 读取已确认的自定义根展开 `{{ROOT:*}}`。
+
 
 <a id="restore"></a>
 
@@ -352,10 +415,10 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 
 | 组 | 云端目录 | 明细 |
 |---|---|---|
-| 本机 profile | `profile/` | package.json / lock / cordis（整组开关，**必需不可取消**） |
-| 提示词 | `prompt/` | `AGENTS.md`、`prompt-inject.md` |
+| 本机 profile | `profile/` | package.json / lock / cordis.patch.yml / cordis.yml / pnpm-workspace.yaml；模型另存 `profile/models.yml`（整组开关，**必需不可取消**） |
+| 提示词 | `prompt/` | `AGENTS.md`（三端共用一份共享副本）；`prompt-inject.md`（旧版遗留，仅存在时备份） |
 | 技能 | `skills/` | 每个技能目录 |
-| 预设 | `presets/` | 每个预设 |
+| 预设（旧目录留档） | `presets/` | 旧版 `.agent-presets/` 目录留档（宿主已不读取）；现行 `preset-*` 声明行随 `profile` 组、预设 bundle 随 `package.json` 同步 |
 | 技能市场台账 | `storages-record/` | 两个台账 json |
 | 插件配置 | `settings/` | 13 个文件（见上节），可单独排除 |
 | 记忆 | `mnemon/` | 整目录 |
@@ -369,6 +432,7 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 - 跳过**两侧都生效**：`capture.ps1` 不抓、`apply.ps1` 不还原；`-PruneSkills` 也不会把勾掉的本机技能当多余项删掉。
 - 另有开关「取消勾选时顺手删掉云端副本」，**默认关**；打开后取消勾选会真的删仓库对应目录（不可恢复）。
 - `本机 profile` 是必需内容：仓库里没有 `profile\package.json` 或 `cordis.patch.yml` 时拉取 `[X] 仓库内容不完整` 退出。
+- **三端共用一份共享副本**：`profile/package.json`、`profile/cordis.patch.yml`、`profile/models.yml`、`profile/host-contract.json`、`prompt/AGENTS.md` 以及带路径的工作区类 `settings/` 文件都只写共享根，不再有 `profile/<平台>/` 之类分区；跨系统差异由拉取时移植合并处理（见[跨 DSH 版本升级](#跨-dsh-版本升级)）。旧平台分区只读兼容，capture 时迁移清理。
 
 <br>
 
@@ -476,6 +540,9 @@ push 失败时会**按真实远端地址归因**：https 走 `ls-remote` 检查�
 
 | 日期 | 版本 | 要点 |
 |---|---|---|
+| 2026-12-23 | 未发布（进行中） | **最新 Issue #33/#34/#35 + PR #31 议题 + DSH 0.3.0-rc.5 适配**：① #34 跨平台安全恢复落地（`apply.ps1` 与 Node `apply` 同源快照解析、缺 package.json/外平台 lane/契约损坏不再整次中止、保留本机时跳过 pnpm 与链接清理及 bundle 硬失败、外平台分区提示翻译暂存保护、两端 `apply-last-result.json` 区分 full/partial、dryRun 零写入与重复 apply 幂等）。② #35 新增 AGENTS.md 显式合并：纯模块 `runtime/prompt-merge.mjs`（有基线 diff3、无基线双边人工选段，冲突未解决 `mergedText` 为空），挂现有 `/config-sync/conflict` 的 `prompt-preview`/`prompt-commit`（保持 13 条路由不变），SHA-256 预检防过期（409）、冲突标记拒绝、双方备份验证、严格原子写与失败回滚、不改写外平台分区、不自动推送；前端「跨端状态」新增常驻合并工具卡，冲突行 AGENTS.md 新增「合并预览」按钮，`sync.ps1` 支持 `choice=merge`。③ PR #31 未直接合入（其非空目录无门禁会外泄个人文件、空树裸 `--force-with-lease` 报 stale info、`fetch HEAD` 遇 unborn HEAD 必败），但其指向的真实 macOS 缺陷已全部独立修复并按复核补全（R1–R9：顶层/子目录递归防泄露、非空探测先于 init/capture、手工 init 无提交同样校验、空树显式 lease、unborn HEAD 分支 refspec 探测与缓存清理、`.ps1` 跨平台骨架与 `同步-*` 本地 exclude、POSIX watcher 等 `spawn/error` 与防锁自杀、`-Manual` 手动退出后同步两端贯通、`restore` 与 `pending-paths`/`absolute-paths` 报告闭环）。④ 本机 DSH 已更新至 0.3.0-rc.5 并实测宿主接口/鉴权/13 路由/bundle 加载/engines 豁免/会话 V4 均兼容（0 处因 rc.5 必改代码）；如实标注 `.agent-presets` 与 `prompt-inject.md` 已是宿主 legacy 项。验收：`selftest` **626 OK / 3 SKIP / 0 fail**、`webdav` 29、`clientcheck`、`session-compat` PASS；独立审查脚本 T1–T8 全过；6 份 PowerShell 脚本解析通过且保持 CRLF+BOM。未提交、未发版，版本号保持 `0.9.1`。 |
+| 2026-12-20 | 未发布（进行中） | **Issue 复核 + DSH 0.3.0-rc.4 适配核对**：GitHub issue 列表（2026-12-20 查询）最新 issue 仍是 #30，0.9.1 的 dd30b42 已修复（scoped 依赖/bundle 误报、打包宿主 asar 挂载枚举），issue 处于 open 但代码与回归断言已在 HEAD；另一个 open 的 #17 是旧支持帖（0.8.2–0.8.4 的修复已发，等待用户反馈失败日志），本轮无需新代码。DSH 最新 npm 版本为 0.3.0-rc.4；release 仅 Bash 工具 `description` 参数兼容，rc.3→rc.4 对比 4 个提交，插件用到的 9 个宿主接口包除版本号外 `lib` 代码未变，升级指南无新增条目；自检夹具更新为 rc.4，结论是插件接口无需改动。本机随后已更新至 rc.4 并实测：client 侧栏 config-sync active、status/scope 未鉴权返回 401（路由已注册、鉴权生效）、真实 profile 的 11 个依赖与 22 个 bundle 均无缺失；仍保持未提交、未发版。 |
+| 2026-12-16 | 未发布（进行中） | **云端单份共享备份 + 拉取时跨平台移植合并**（未发布、未改版本号，仍为已发布的 `0.9.1`）：`profile/package.json`、`profile/cordis.patch.yml`、`profile/models.yml`、`profile/host-contract.json`、`prompt/AGENTS.md`、工作区类 `settings/<laned>` 只保留一份共享副本，不再按平台分区；旧 `profile/<平台>/`、`prompt/<平台>/`、`settings/<平台>/` 只读兼容（读写取最新的一份），capture 写出共享根后迁移清理并入云端删除队列。Node 侧拉取另一套系统的配置时按本机移植合并应用：`package.json` 本机优先 + 新增依赖（自带 `pnpm install`，失败回滚）、`cordis.patch.yml` 逐条翻译/过滤（不可移植保留本机或跳过并记入 `skippedByScope`）、共享 `profile/models.yml` 整段应用、`AGENTS.md` 翻译后应用并备份；Windows↔Mac 共用 `prompt/AGENTS.md` 双向互拉。PowerShell `apply` 在版本漂移保留本机启动配置时仍用共享 `profile/models.yml` 替换模型段。验收：`selftest` 584 OK / 3 SKIP / 0 fail、`webdav` 29、`clientcheck` 57、`session-compat` PASS；并在真实数据的隔离副本上 apply 成功（Windows package 移植合并、`pnpm install` 装上 `dsh-toolbox-ui`、patch 合并覆盖 9 新增 4、跳过不可移植项、共享 models 生效）。并已在当前 Mac 本机的真实 profile 上应用（有备份）。 |
 | 2026-11-28 | 0.6.49 | **macOS 全面可用**（本机切到 macOS 后集中修 Windows 假设）：① 客户端根 `isAppRoot` 只认 `<root>/resources`，`.app` bundle 永远认不出 → AppRoot 为空、面板报「定位不到客户端根目录」；改按 `Contents/Resources` 归一。② app / Electron 版本写死 `<root>/resources/app.asar` 与 `<root>/version`；改由 `runtime/platform.mjs` 读（asar 头解析 + Framework 的 Info.plist）。③ 仓库路径只探 `D:/G:/C:`，且 POSIX 上把 `D:\dsh-config` 当相对路径真建目录；改默认 `~/dsh-config` + 按平台校验形状。④ 退出后同步只找 `post-exit.ps1`（macOS 上 spawn powershell 必 ENOENT）；新增 `runtime/post-exit.mjs`。⑤ 自更新只找 `install-plugin.ps1`；新增 `runtime/install-plugin.mjs`（sha256/integrity 校验 + 自己解 tarball + 回滚）。⑥ 新机器 pull 缺 `Initialize-RepoIfNeeded` 等价物 →「拉取成功、什么都没落地」；改先 ls-remote 取默认分支再 checkout 跟踪。⑦ capture 不写执行体 → 首次推送后仓库被判「不像仓库」；改与 Windows 版一样把引擎模块写进仓库根。⑧ POSIX 还原脚本裸调 restore；改与 .cmd 对齐（快照信息 → `-DryRun` → 确认 → 真跑，响应带 backup）。⑨ 面板路径占位符 / 执行体名随平台。⑩ 自检改临时隔离 `DSH_HOME`（`--in-place` 才连真机），不再把测试值写进用户配置。⑪ 云端目标卡强制编辑态下 `activeMode` 不跟随下拉框 —— 选 WebDAV 仍显示 Git 字段、保存报「请填写 WebDAV 地址」（用户实测），并停止在 WebDAV 模式下回写 git 设置。⑫ **安全**：私钥名单只有自家文件名，`id_ed25519` / `id_rsa` / `*.ppk` 这类裸名会被原样上传；改按名字 + 内容（PEM / PuTTY 头）双重拦截，上传侧与 capture 共用同一份正则。⑬ 新增 `tools/webdav-selftest.mjs`：进程内最小 WebDAV 服务器，覆盖逐级 MKCOL、sha256 判重、冲突留底、空云端、不可达、明文闸门。⑭ 后台自动拉取（启动 8 秒首检）在 macOS 上也会弹原生框，而那条路径没有请求也没有面板 —— 框被窗口挡住就等于「自动拉取永不发生」；改挂 `status.auto.pullPrompt` + 日志，由面板一键接手，Windows 保持原样。⑮ macOS 上 /var、/tmp 是指向 /private/... 的符号链接，`git rev-parse --show-toplevel` 报真实路径，而引擎按字面量比 —— 仓库放在符号链接目录（/tmp/dsh-config 或链到外置盘）时推送/拉取一进门就报「这个目录不是仓库根」；改成两边 realpath 后再比。⑯ 同步范围卡：非 Windows 只有四组真会同步，范围卡却照样列出十二组可勾 —— 现在按平台带 `supported`，不支持的组禁用并标注「此平台暂不支持」。⑰ 会话记录进 Node 引擎：`--ws-<工作区ID>--` 稳定目录名 + `session-index.json` + 四块数据字节保真；会话日志走 seq 护栏，两台机器同时写同一会话不再互相覆盖出 `seq gap`；默认工作区不参与同步。⑱ 插件数据 / 额外路径也进 Node 引擎：规则（单文件上限 / 排除通配 / 跳过目录 / 安全必需项）收进 `runtime/extra-rules.mjs`，面板与引擎共用一份；顺带修掉「每次 capture 都重写所有文本文件、谎报改动数」。⑲ profile 组补 `cordis.yml`（哪些插件开着）与 `pnpm-workspace.yaml`，入库占位符化、apply 展开成本机路径。⑳「插件设置与工作流」进 Node 引擎（14 个配置文件，清单共用 `runtime/settings-sources.mjs`），易变计数清零；凭据嗅探提到共用模块，名字 + 内容两道门（之前 settings 会把带 apiKey 的配置原样入仓）。㉑ 再补三组：技能市场台账、记忆数据（`<AppRoot>/mnemon`）、本地源码插件（`link:` 目录打包成 `local-plugins/<名字>.zip`，新写的最小 zip 读写只依赖 `node:zlib`；换机解到 `<DshHome>/local-plugins-restore/` 由用户重新 link）。顺带修「源码里出现 apikey 字样就被当凭据」的误判。㉒ 最后一组「工作区资料」进 Node 引擎，但只同步**登记表**（registry-only）：仓库里是 `workspace/workspace-registry.json`（id / 标题 / 槽名 / 占位符路径 / 会话 id / 默认工作区），不搬文件树（本机 5 个工作区里有 1.9 GB 的那个）；还原按 id 合并且本机优先，另存 `workspace-from-cloud.json` 备查。至此 **12 组全部支持**。㉓ 跨平台拉取护栏：另一套系统传上去的 `profile/*` 与 `prompt/AGENTS.md` 只摊到 `profile-from-cloud/`、`prompt-from-cloud/`，不覆盖本机。㉔ 跨平台时 `settings` 组那份整份工作区登记表也不铺（实测会把本机 5 个工作区换成 19 个 `D:\` 路径）。㉕ 跨平台移植 `runtime/porting.mjs`：路径按「映射表 → 环境变量 → WSL → `C:\Users` → 同名工作区」翻译，`package.json` 本机优先合并、`link:` 目标必须真有 `package.json`、`file:` 缺 tgz 就丢，bundles 同步收敛；工作区登记表翻译后按 id 合并；推送后自动删云端的 `browser-profiles`（Login Data / Cookies）。㉘ 平台分区：`profile/<平台>/`、`prompt/<平台>/AGENTS.md`、`settings/<平台>/dsh-workspaces.json`，读时本平台优先、根目录老位置只读不写 —— 一份仓库给 Windows / macOS / Linux 各用各的。**注意 Windows 仍写根目录那份**（PowerShell 引擎未改），等于「Windows 的区 = 根目录」：Mac / Linux 只读不写根目录，因此谁也不会覆盖谁；等 Windows 侧跑上 Node 引擎后会自动改写成 `profile/win32/`，届时根目录那份成为历史遗留、可删。㉙ 共享配置互相覆盖：`skills`/`presets` 按云端镜像（删掉本机多出来的，删前留底）；㉚ 全局提示按平台分开（`prompt/<平台>/AGENTS.md`）。㉛ 契约按平台读（`profile/<平台>/host-contract.json` 优先）；㉜ 会话 `session.lock` 不同步（推送时清云端历史锁）。㉝ 修 Windows 更新必失败：TransformBlock 传 FileStream 在 PowerShell 7 无重载（ReadAllBytes 后再算）。验收：`selftest` 548 条 / `webdav-selftest` 26 条 / `clientcheck` 57 条全绿 |
 | 2026-11-28 | 0.6.48 | **修 issue #7 / #8（第三方 WebDAV 连不上）与 #9（反馈带不了截图）**：① WebDAV 卡新增 **User-Agent** 输入项（issue #8）——部分第三方 DAV（群晖 / 坚果云 / 自建）按客户端名放行或拦截，没有这一项就只能看到「连不上」。UA 留空 = **完全不发这个头**（实测：Node 的 `fetch` 永远自带 `node` 这个 UA、无法表达「不发」，所以传输层从 `fetch` 换成 `node:http`/`node:https`，并自己处理重定向与 `Content-Length`；Windows 的 PowerShell 与 macOS/Linux 的 Node 引擎都走同一个 `webdav.mjs`，行为一致）。UA 只接受单行可见 ASCII（≤ 200 字符、不含换行 / 中文 / 制表符），非法值保存时直接报错，不静默存成空。② 连不上时**按状态码分开说原因**（issue #7）——原来一律是「连不上或认证失败（PROPFIND 无响应）」，用户既不知道是密码错、还是服务不支持 PROPFIND、也不知道该改哪一项；现在 401 / 403 / 404 / 405 / 重定向 / 超时 / 证书各有一句话，并给出「该改哪一项」；「测试连接」还会报出**实际发出去的 UA**，方便区分「服务端按客户端过滤」与别的原因。③ **问题反馈支持图片 / 视频 / 日志附件**（issue #9）——走 GitHub 的 release asset 接口传成反馈仓库自己的资产，正文引用它（图片内联、视频与日志给链接），不借道第三方图床，换机器与别人看都能打开；asset 接口只有 release 有（Issue 没有），所以附件挂在草稿 release（tag `feedback-assets`）上，不会出现在 Releases 页面；上限 4 个 / 单个 20 MB、类型白名单；不合格的附件逐条报错，**没有令牌时明确告知「附件没上传、请手动拖进网页」而不是静默丢弃**；建 Issue 失败时已上传的附件 URL 存进待发队列，补发时直接引用不重复上传。④ 顺带把 README 里「宿主挂 7 条路由」的陈旧数字改成实际的 13 条。验收：`tools/selftest.mjs` 374 条断言全绿（含 40 条新增：UA 真发出去 / 留空不发 / 四类非法值被拒 / 401·403·405 原因分得开 / 404 仍算「云端是空的」 / WebDAV 上传→跳过→下载整条通路实测 / 附件白名单与正文引用）、`tools/clientcheck.mjs` 全绿；另有 6 条与本次改动无关的既有失败（需要真实远端与真实客户端安装目录的用例）在改动前后完全一致 |
 | 2026-11-27 | 0.6.47 | **更新只查 npm + 在线安装**：更新检查整体换成读 npm registry（dist-tags 定版本、单版本文档取 dist.tarball / dist.integrity、说明取包内 version.json），GitHub 的 raw / API / gh-proxy / ghfast 四条清单源与「更新清单 / 更新令牌」两项设置一起退休；市场索引 `source.type` 从 git 改成 npm，装的就是在线版。顺带修两个真 bug：① 旧「清单记 pnpm pack 的 sha256、npm 当兜底下载」在校验那步必然失败（实测 npm pack 与 registry 上的 tarball 逐字节一致，但与 pnpm pack 的资产不同），现在校验值取自 registry 自己；② 市场索引 publishTimestamp 写成毫秒而非 Unix 秒，DSH 的 parseMarketIndex 会拒掉整个索引——插件市场里此前根本读不出这个插件。功能代码改动集中在更新链路，同步/还原逻辑未动。验收：64 套隔离夹具共 1064 条断言全绿（不含检查这份 README 的文档对账套件本身；另有 1 条权限断言在 Windows 上标 SKIP，不会假装通过） |

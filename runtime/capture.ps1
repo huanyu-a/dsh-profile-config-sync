@@ -871,7 +871,18 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json'))) {
 } elseif (-not $hostAppVersion) {
   Warn "读不到 app 版本（$AppRoot\resources\app\package.json），跳过 host-contract.json"
 } else {
-  $contractText = ("{`n  `"appVersion`": `"$hostAppVersion`",`n  `"electronVersion`": `"$(Get-HostElectronVersion $AppRoot)`"`n}`n")
+  $hostArch = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'AMD64' { 'x64' } 'x86' { 'ia32' } default { if ($env:PROCESSOR_ARCHITECTURE) { $env:PROCESSOR_ARCHITECTURE.ToLower() } else { 'unknown' } } }
+  $contractText = @"
+{
+  "appVersion": "$hostAppVersion",
+  "electronVersion": "$(Get-HostElectronVersion $AppRoot)",
+  "platforms": ["win32"],
+  "platformFamily": "windows",
+  "os": "win32",
+  "arch": "$hostArch"
+}
+"@
+  $contractText = $contractText + "`n"
   $norm = $contractText -replace "`r`n", "`n"
   $now = if (Test-Path -LiteralPath $contractPath) { ([IO.File]::ReadAllText($contractPath) -replace "`r`n", "`n") } else { '' }
   if ($now -ceq $norm) {

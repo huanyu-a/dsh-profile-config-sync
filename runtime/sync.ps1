@@ -403,21 +403,52 @@ function New-ConflictReport([string]$RemoteRef, [string]$HeadBefore) {
   只删普通文件：目录/链接不动，避免误删整棵会话树。
 #>
 function Resolve-ConflictChoices($Report) {
-  $cloud = 0; $local = 0; $pending = 0
-  foreach ($it in @($Report.items)) {
+  $items = @($Report.items)
+  # 先整批校验：任何 merge 项缺合并文件或含冲突标记都直接拒绝，绝不先删一半本机文件再报未选
+  foreach ($it in $items) {
+    if ([string]$it.choice -ne 'merge') { continue }
+    $mp = Join-Path $Report.backupDir ('合并-Merged\' + [string]$it.path)
+    $ok = $false
+    if (Test-Path -LiteralPath $mp) {
+      try {
+        $mt = [IO.File]::ReadAllText($mp)
+        $ok = ($mt.Trim().Length -gt 0) -and ($mt -notmatch '(?m)^<{7,}\s') -and ($mt -notmatch '(?m)^>{7,}\s')
+      } catch { $ok = $false }
+    }
+    if (-not $ok) {
+      Warn ("合并结果缺失、为空或含冲突标记，拒绝应用：{0}（请在面板重新预览合并）" -f $it.path)
+      return [pscustomobject]@{ Cloud = 0; Local = 0; Merge = 0; Pending = $items.Count }
+    }
+  }
+  $cloud = 0; $local = 0; $merge = 0; $pending = 0
+  foreach ($it in $items) {
     $choice = [string]$it.choice
     $full = Join-Path $RepoRoot $it.path
-    if ($choice -eq 'cloud' -or $choice -eq 'local') {
+    if ($choice -eq 'cloud' -or $choice -eq 'local' -or $choice -eq 'merge') {
       if (Test-Path -LiteralPath $full) {
         try {
           $info = Get-Item -LiteralPath $full -Force
           if (-not $info.PSIsContainer) { Remove-Item -LiteralPath $full -Force }
         } catch { Warn ('清不掉：' + $it.path + ' — ' + $_.Exception.Message) }
       }
-      if ($choice -eq 'cloud') { $cloud++ } else { $local++ }
+      if ($choice -eq 'cloud') { $cloud++ } elseif ($choice -eq 'local') { $local++ } else { $merge++ }
     } else { $pending++ }
   }
-  return [pscustomobject]@{ Cloud = $cloud; Local = $local; Pending = $pending }
+  return [pscustomobject]@{ Cloud = $cloud; Local = $local; Merge = $merge; Pending = $pending }
+}
+
+function Restore-MergedKept($Report) {
+  $n = 0
+  foreach ($it in @($Report.items)) {
+    if ([string]$it.choice -ne 'merge') { continue }
+    $src = Join-Path $Report.backupDir ('合并-Merged\' + [string]$it.path)
+    if (-not (Test-Path -LiteralPath $src)) { continue }
+    $dst = Join-Path $RepoRoot $it.path
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    $n++
+  }
+  return $n
 }
 
 function Restore-LocalKept($Report) {
@@ -1205,10 +1236,10 @@ $report = Read-ConflictFile
 $fetchedThisRun = $false
 if ($report) {
   $rc = Resolve-ConflictChoices $report
-  Say ("  上一轮选择：用云端 {0} 项，用本机 {1} 项，未选 {2} 项" -f $rc.Cloud, $rc.Local, $rc.Pending)
+  Say ("  上一轮选择：用云端 {0} 项，用本机 {1} 项，合并 {2} 项，未选 {3} 项" -f $rc.Cloud, $rc.Local, [int]$rc.Merge, $rc.Pending)
   if ($rc.Pending -gt 0) {
     Write-ConflictFile $report
-    Die ("还有 {0} 项冲突没选：打开面板「同步冲突」逐项选「用本机 / 用云端」，再点「立即拉取」。`n        清单：{1}" -f $rc.Pending, (Get-ConflictPath))
+    Die ("还有 {0} 项冲突没选或合并结果不可用：打开面板「同步冲突」逐项选「用本机 / 用云端」（AGENTS.md 可点「合并预览」），再点「立即拉取」。`n        清单：{1}" -f $rc.Pending, (Get-ConflictPath))
   }
 } else {
   # 没有清单：先 fetch（让 origin/<branch> 是最新的），再算「谁挡路」。
@@ -1228,7 +1259,7 @@ if ($report) {
       Say ("  [!] 有 {0} 个本机文件会被云端版本覆盖，已备份本机副本并生成冲突清单" -f $conflictCount)
       Say ("      清单：{0}" -f (Get-ConflictPath))
       Say ("      备份：{0}" -f $rp.backupDir)
-      Say "      打开面板「同步冲突」逐项选「用本机 / 用云端」，再点「立即拉取」"
+      Say "      打开面板「同步冲突」逐项选「用本机 / 用云端」（AGENTS.md 还可点「合并预览」），再点「立即拉取」"
       exit 6
     }
   }
@@ -1278,6 +1309,8 @@ $reportAfter = Read-ConflictFile
 if ($reportAfter) {
   $back = Restore-LocalKept $reportAfter
   if ($back -gt 0) { Ok ("已把 {0} 个「用本机」的文件写回工作区（下次推送会带上）" -f $back) }
+  $mback = Restore-MergedKept $reportAfter
+  if ($mback -gt 0) { Ok ("已把 {0} 个「合并」结果写回工作区（下次正常推送同步，未自动推送）" -f $mback) }
   Remove-Item -LiteralPath (Get-ConflictPath) -Force -ErrorAction SilentlyContinue
   Ok ("冲突清单已清除：{0}" -f (Get-ConflictPath))
 }

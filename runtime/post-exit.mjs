@@ -63,6 +63,9 @@ const maxWaitMinutes = Number(a.MaxWaitMinutes ?? a.maxWaitMinutes ?? 30)
 const maxWait = Number.isFinite(maxWaitMinutes) && maxWaitMinutes >= 0 ? maxWaitMinutes : 30
 // 夹具用：跳过「等客户端退出」这一步（自检里 DSH 本来就在跑，否则每套夹具都要等 30 分钟）。
 const forceRun = a.ForceRun === true || a.forceRun === true
+// 用户在面板明确点了「立即推送 / 拉取（退出后执行）」：这是显式一次性指令，不受自动推送/拉取开关约束。
+// 自动排队的任务不带 -Manual，仍然受 autoPush / autoPull 第二道闸保护。
+const manualRun = a.Manual === true || a.manual === true || a.Manual === 'true'
 const updateTgz = String(a.UpdateTgz || a.updateTgz || '')
 const updateVersion = String(a.UpdateVersion || a.updateVersion || '')
 
@@ -296,14 +299,14 @@ try {
     } catch { /* 拿不到 pid 文件只是父进程少一次确认，不影响执行 */ }
   }
   // 接管互斥锁：等待阶段记的是那个等待进程的 pid，这里换成真正干活的进程。
-  try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, mode, at: Date.now() }), 'utf8') } catch { /* 忽略 */ }
+  try { writeFileSync(lockFile, JSON.stringify({ pid: process.pid, mode, manual: manualRun, at: Date.now() }), 'utf8') } catch { /* 忽略 */ }
 
   log(`开始：mode=${mode} watchPid=${watchPid} repo=${repoRoot || '(未配置)'}`)
 
   // 动手前重读开关（第二道闸）：本进程是 detached 的，排队时开关开着，但用户可能在
   // DSH 退出之前把它关掉。宿主 cancelWatcher 会尽力杀进程，跨平台 kill 不保证成功 ——
   // 所以脚本自己也要看一眼设置，关了就放弃。与 post-exit.ps1 同语义。
-  if (mode === 'push' || mode === 'pull') {
+  if (!manualRun && (mode === 'push' || mode === 'pull')) {
     let switchOn = false
     try {
       const st = JSON.parse(readFileSync(join(dshHome, 'dsh-config-sync.json'), 'utf8'))
