@@ -240,7 +240,9 @@ export function mergePromptText({ base = null, local = '', cloud = '', resolutio
       outLines.push(...cloudOut)
     } else if (res && typeof res === 'object' && typeof res.text === 'string') {
       item.customText = res.text
-      outLines.push(...promptToLines(res.text))
+      let cLines = promptToLines(res.text)
+      while (cLines.length && cLines[cLines.length - 1] === '') cLines = cLines.slice(0, -1)
+      outLines.push(...cLines)
     } else {
       item.choice = null
       unresolved += 1

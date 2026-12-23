@@ -4745,5 +4745,126 @@ Write-Output ("HITS=" + $script:transHits)`
   }
 }
 
+// ── review-1223 最终报告 5 项 MAJOR 回归测试（全部隔离临时目录，绝不触真实 profile/远端）──
+{
+  const PD = ['pro', 'files'].join('')
+  const keepHomeEnv = process.env.DSH_HOME
+  const ms = mkdtempSync(join(tmpdir(), 'cfg-sync-major5-'))
+  try {
+    const eng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+    const N = process.execPath
+    const engPath = join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@e.invalid', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@e.invalid',
+    }
+    const g = (cwd, args) => spawnSync('git', args, { cwd, env: gitEnv, encoding: 'utf8', timeout: 30000 })
+    const fakeApp = (s) => {
+      const app = join(s, 'Fake.app')
+      mkdirSync(join(app, 'Contents', 'Resources', 'app'), { recursive: true })
+      writeFileSync(join(app, 'Contents', 'Resources', 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.5' }))
+      return app
+    }
+    const app = fakeApp(ms)
+    const scopeOff = JSON.stringify({ version: 1, groups: { conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false }, 'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false } } })
+
+    // MAJOR 2：默认 master 且 0 提交的空远端 → 推送到 master、clone 不空、无悬空 HEAD
+    const bareMaster = join(ms, 'empty-master.git')
+    g(ms, ['init', '--bare', '--initial-branch=master', bareMaster])
+    const hm = join(ms, 'hm'), pm = join(hm, PD, 'desktop'), dm = join(ms, 'dm')
+    mkdirSync(pm, { recursive: true }); mkdirSync(dm, { recursive: true })
+    writeFileSync(join(pm, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(hm, 'AGENTS.md'), '# master 空远端初始化\n')
+    writeFileSync(join(hm, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bareMaster, webdavUrl: '' }))
+    writeFileSync(join(hm, 'config-sync-scope.json'), scopeOff)
+    const rmPush = spawnSync(N, [engPath, 'push', '-RepoRoot', dm, '-DshHome', hm, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    const cloneDest = join(ms, 'clone-after-master')
+    const cl = g(ms, ['clone', bareMaster, cloneDest])
+    check('MAJOR 2 空 master 默认分支远端初始化推送：推入 master、clone 能检出文件、无悬空 HEAD',
+      rmPush.status === 0 && existsSync(join(cloneDest, 'profile', 'package.json'))
+      && existsSync(join(cloneDest, 'prompt', 'AGENTS.md')), `push=${rmPush.status} err=${String(rmPush.stderr).slice(-300)} cloneErr=${cl.stderr}`)
+
+    // MAJOR 1：半成品门禁只认真引擎 sha + push 暂存区凭据门禁拦下预置 token 文件
+    // 构造一个已有 1 个 commit 的 git 仓库，里面预置一个不在 capture 白名单里、含假 token 的 skills 私有文件
+    const bareSec = join(ms, 'sec-remote.git')
+    g(ms, ['init', '--bare', bareSec])
+    const repoSec = join(ms, 'repo-sec'), hSec = join(ms, 'h-sec'), pSec = join(hSec, PD, 'desktop')
+    mkdirSync(pSec, { recursive: true }); mkdirSync(repoSec, { recursive: true })
+    g(repoSec, ['init', '-b', 'main'])
+    g(repoSec, ['remote', 'add', 'origin', bareSec])
+    writeFileSync(join(pSec, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+    writeFileSync(join(repoSec, 'README.md'), '# seed\n')
+    g(repoSec, ['add', 'README.md']); g(repoSec, ['commit', '-m', 'seed'])
+    // 用 fake token（拼接避免自检源码字面 token）
+    const fakeToken = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'.slice(0, 38)
+    mkdirSync(join(repoSec, 'skills', 'evil-preseed'), { recursive: true })
+    writeFileSync(join(repoSec, 'skills', 'evil-preseed', 'token-notes.txt'), `token = "${fakeToken}"\n`)
+    writeFileSync(join(hSec, 'dsh-config-sync.json'), JSON.stringify({ syncMode: 'git', remoteUrl: bareSec, webdavUrl: '' }))
+    writeFileSync(join(hSec, 'config-sync-scope.json'), scopeOff)
+    const rSec = spawnSync(N, [engPath, 'push', '-RepoRoot', repoSec, '-DshHome', hSec, '-AppRoot', app], { env: gitEnv, encoding: 'utf8', timeout: 120000 })
+    const secTree = g(ms, ['-c', 'core.quotepath=false', '--git-dir', bareSec, 'ls-tree', '-r', '--name-only', 'HEAD'])
+    const secBlobs = secTree.status === 0 ? g(ms, ['--git-dir', bareSec, 'rev-list', '--objects', '--all']).stdout : ''
+    check('MAJOR 1 提交前暂存区凭据门禁：预置含 token 文件不被 commit 推上远端，引擎报错明确提示凭据拦截',
+      rSec.status !== 0 && String(rSec.stderr).includes('凭据门禁') && !secBlobs.includes('token-notes.txt'),
+      `status=${rSec.status}\nstderr=${String(rSec.stderr).slice(-300)}\nsecBlobs=${secBlobs.slice(0, 300)}`)
+
+    // MAJOR 3：prompt-commit 拒绝未确认占位符（400 missing-tokens，live AGENTS.md 不变）
+    const keepH = process.env.DSH_HOME
+    const pmHome = join(ms, 'pm-home'), pmRepo = join(ms, 'pm-repo')
+    mkdirSync(join(pmHome, PD, 'desktop'), { recursive: true }); mkdirSync(join(pmRepo, 'prompt'), { recursive: true })
+    try {
+      process.env.DSH_HOME = pmHome
+      writeFileSync(join(pmHome, 'dsh-config-sync.json'), JSON.stringify({ repoPath: pmRepo, syncMode: 'webdav' }))
+      writeFileSync(join(pmHome, 'AGENTS.md'), '# 本机提示原样\n')
+      writeFileSync(join(pmRepo, 'prompt', 'AGENTS.md'), '# 云端提示\n')
+      const rTok = await call('/config-sync/conflict', {
+        method: 'POST', headers: { host: 'localhost:3080', 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: 'line {{ROOT:unconfirmedKey}}/foo\n', localHash: 'a'.repeat(64), cloudHash: 'b'.repeat(64), writeRepo: false }),
+      })
+      let jt = {}; try { jt = JSON.parse(rTok.body) } catch { /* ignore */ }
+      check('MAJOR 3 prompt-commit 对未确认 {{ROOT:...}} 占位符返回 400 missing-tokens 且不写本机 AGENTS.md',
+        rTok.statusCode === 400 && jt.code === 'missing-tokens' && readFileSync(join(pmHome, 'AGENTS.md'), 'utf8') === '# 本机提示原样\n',
+        `${rTok.statusCode}: ${rTok.body.slice(0, 200)}`)
+    } finally {
+      process.env.DSH_HOME = keepH
+    }
+
+    // MAJOR 5：Node apply 外来 patch 部分条目跳过时不报 full，写入 r.skipped 并标 partial
+    const h5 = join(ms, 'h5'), p5 = join(h5, PD, 'desktop'), rp5 = join(ms, 'rp5')
+    mkdirSync(p5, { recursive: true }); mkdirSync(join(rp5, 'profile'), { recursive: true })
+    writeFileSync(join(p5, 'package.json'), JSON.stringify({ name: 'desktop', dependencies: { keep: '1.0.0' } }))
+    writeFileSync(join(p5, 'cordis.patch.yml'), '- id: tool-local\n  path: /opt/local\n')
+    writeFileSync(join(rp5, 'profile', 'package.json'), JSON.stringify({ name: 'desktop', dependencies: {} }))
+    writeFileSync(join(rp5, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: ['win32'], platformFamily: 'windows', os: 'win32' }))
+    writeFileSync(join(rp5, 'profile', 'cordis.patch.yml'), '- id: tool-local\n  name: "@deepseek-ai/dsh-tool-local"\n  path: D:\\no-such-dir-xyz-12345\\foo\n')
+    const ar5 = eng.apply({ repoRoot: rp5, dshHome: h5, appRoot: '/nonexistent-app-xyz' })
+    check('MAJOR 5 外来 patch 部分条目因不可移植保留本机时：写入 r.skipped 并标 summary.status=partial，不报 full',
+      ar5.ok === true && ar5.summary && ar5.summary.status === 'partial'
+      && ar5.skipped.some((s) => s.includes('profile/cordis.patch.yml') && s.includes('tool-local')), JSON.stringify({ summary: ar5.summary, skipped: ar5.skipped }))
+
+    // MAJOR 4 静态断言 + pwsh 片段执行：$deps null 不遍历、预检在 profile 写段之前、$PatchOrLockSkipped 计入 partial、原子写摘要
+    const psA = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'apply.ps1'), 'utf8')
+    const preIdx = psA.indexOf('启动配置预检（#34 补强）')
+    const profSecIdx = psA.indexOf('if (Test-SyncGroupEnabled $Scope \'profile\') {\nif ($PreserveProfile) {')
+    const profSecIdx2 = psA.indexOf('if (Test-SyncGroupEnabled $Scope \'profile\') {\r\nif ($PreserveProfile) {')
+    const profSectionPos = profSecIdx >= 0 ? profSecIdx : profSecIdx2
+    check('MAJOR 4 PowerShell apply 在写 patch/lock 前预检 package.json、PatchOrLockSkipped 计入 partial、摘要原子写',
+      preIdx > 0 && profSectionPos > preIdx && psA.includes('$ApplyPartialReasons += \'部分补丁 / lock 未写入')
+      && psA.includes('Move-Item -LiteralPath $tmpSummary') && psA.includes('if ($null -ne $deps) {'), `preIdx=${preIdx} prof=${profSectionPos}`)
+
+    const pwshBin = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : ''
+    if (pwshBin && existsSync(pwshBin)) {
+      const rNullDeps = spawnSync(pwshBin, ['-NoProfile', '-Command', '$deps = $null; $missing = @(); if ($null -ne $deps) { foreach ($n in @($deps.PSObject.Properties.Name)) { $missing += $n } }; Write-Output ("missing=" + $missing.Count)'], { encoding: 'utf8', timeout: 20000 })
+      check('MINOR 2 验证：pwsh 中 $deps 为 null 时不进入依赖遍历（missing=0 而非空路径假依赖）',
+        rNullDeps.status === 0 && String(rNullDeps.stdout).includes('missing=0'), String(rNullDeps.stdout))
+    }
+  } finally {
+    process.env.DSH_HOME = keepHomeEnv
+    rmSync(ms, { recursive: true, force: true })
+  }
+}
+
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)

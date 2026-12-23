@@ -835,6 +835,30 @@ if ($ProfileSourceKind -eq 'none' -or -not $ProfileDirReady) {
   Ok "宿主版本一致（app = $hostAppVersion）"
 }
 
+# 启动配置预检（#34 补强）：在写任何 patch / lock 之前先验证来源 package.json 合法且无未确认占位符。
+# 否则会出现「package 保留旧版、patch/lock 却换成云端」的混搭启动配置。
+if (-not $PreserveProfile -and (Test-SyncGroupEnabled $Scope 'profile')) {
+  $prePkgPath = Join-Path $ProfileSourceDir 'package.json'
+  $prePkgOk = $false
+  $prePkgWhy = ''
+  if (-not (Test-Path -LiteralPath $prePkgPath)) { $prePkgWhy = '来源目录缺 package.json' }
+  else {
+    try {
+      $preRaw = Expand-TokenText (Read-TextPreserveBom $prePkgPath) (Get-SyncRoots $DshHome $AppRoot $WorkspaceHome)
+      $preObj = $preRaw | ConvertFrom-Json -ErrorAction Stop
+      if ($null -eq $preObj) { $prePkgWhy = 'package.json 解析结果为空' } else {
+        $preMiss = @(Get-MissingTokens $preRaw)
+        if ($preMiss.Count -gt 0) { $prePkgWhy = ('package.json 含未确认占位符：' + ($preMiss -join '、')) } else { $prePkgOk = $true }
+      }
+    } catch { $prePkgWhy = 'package.json 不是合法 JSON' }
+  }
+  if (-not $prePkgOk) {
+    $PreserveProfile = $true
+    Warn "启动配置预检未通过（$prePkgWhy）：保留本机启动配置（patch/lock/package 全部保持本机），暂存仓库启动文件供审阅，继续其余可移植内容（部分应用）"
+  }
+}
+$PatchOrLockSkipped = $false
+
 # ---------- 1. 备份现有配置（$BackupDir 已在脚本开头统一建立） ----------
 $backedUp = 0
 foreach ($f in @('package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml', 'cordis.patch.yml')) {
@@ -942,6 +966,7 @@ if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)
   if (-not $sharedRaw.Trim()) { $sharedRaw = Get-SharedPatchText $part.Shared }
   $merged = Join-PatchText $part.Preamble $part.Machine $sharedRaw
   if ((@(Get-MissingTokens $merged)).Count -gt 0) {
+    $PatchOrLockSkipped = $true
     Warn "跳过 cordis.patch.yml 写入：展开后仍有未确认的占位符，保留本机补丁"
   } else {
     if ($merged -ne (Read-TextPreserveBom $patchDst)) { Write-TextPreserveBom $patchDst $merged }
@@ -950,7 +975,7 @@ if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)
 }
 foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
   $src = Join-Path $ProfileSourceDir $f
-  if (-not (Test-Path -LiteralPath $src)) { Warn "来源分区里没有 profile\$f，保留本机现状"; continue }
+  if (-not (Test-Path -LiteralPath $src)) { $PatchOrLockSkipped = $true; Warn "来源分区里没有 profile\$f，保留本机现状"; continue }
   # 必须读→替换→写。直接 Copy-Item 会把仓库里的 {{APP_ROOT}} 或别的机器的盘符原样带过来，
   # 进而让 pnpm-lock.yaml 与 package.json 对不上，--frozen-lockfile 必挂。
   $raw = Expand-AllTokens (Read-TextPreserveBom $src) $appRootFwd
@@ -959,6 +984,7 @@ foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
   # 任何占位符残留都算失败：只检查 APP_ROOT/WORKSPACE_HOME 会放过 {{DSH_HOME}} / {{ROOT:*}}，
   # 那两个漏进本机后，工具路径就是字面量占位符（实测 cordis.patch.yml 的 pwsh7.cmd 这条）。
   if ((@(Get-MissingTokens $raw)).Count -gt 0) {
+    $PatchOrLockSkipped = $true
     Warn "跳过 $f 写入：展开后仍有未确认的占位符（保留本机现状）"
     continue
   }
@@ -1055,6 +1081,7 @@ $canWritePkg = $true
 $pkgMissTokens = @(Get-MissingTokens $pkgRaw)
 if ($pkgMissTokens.Count -gt 0) {
   $canWritePkg = $false
+  $PatchOrLockSkipped = $true
   Warn ("package.json 含未确认的占位符路径（" + ($pkgMissTokens -join '、') + "），已保留本机 package.json（部分应用）；请在面板「本机路径」确认后再拉取")
 }
 if ($canWritePkg) {
@@ -1722,27 +1749,29 @@ if (-not $PreserveProfile -and $ProfileBootWritten -and (Test-SyncGroupEnabled $
 Say ""
 Say "== 自检 =="
 $deps = $null
-try { if (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json')) { $deps = (Get-Content -LiteralPath (Join-Path $ProfileDir 'package.json') -Raw -Encoding utf8 | ConvertFrom-Json).dependencies } } catch { $deps = $null }
-$missing = @()
-foreach ($name in @($deps.PSObject.Properties.Name)) {
-  # 包名里的 / 要换成 \ 才是真实的 node_modules 路径（@scope/name → @scope\name）
-  $probe = Join-Path $ProfileDir ("node_modules\" + ($name -replace '/', '\'))
-  if (-not (Test-Path -LiteralPath $probe)) { $missing += $name }
-}
-if ($missing.Count -eq 0) {
-  Ok "全部 $(@($deps.PSObject.Properties).Count) 个插件依赖已就位"
-} else {
-  Warn ("缺少 $($missing.Count) 个插件：" + ($missing -join ', '))
-  # 拉取只还原配置文件，不会替本机安装依赖：仓库里没有这些插件的实体（它们该由 pnpm install 从
-  # registry 装，或从 local-plugins 的归档解压）。把每一个都记进未同步清单，面板会常驻提示
-  # 「装好插件后再拉取一次」，否则用户只看到插件页少几项、不知道下一步做什么。
-  foreach ($nm in $missing) {
-    $why = '插件未安装到本机：拉取不会替你装依赖。'
-    if ($SkipInstall) { $why += '本次带了 -SkipInstall，pnpm install 被跳过；' }
-    $why += '在 profile 目录执行一次 pnpm install（或去掉 -SkipInstall 重跑本脚本），装好后重新拉取一次。'
-    Add-SyncNotice -Kind 'plugin-missing' -Path $nm -Reason $why
+try { if (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json')) { $deps = (Get-Content -LiteralPath (Join-Path $ProfileDir 'package.json') -Raw -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop).dependencies } } catch { $deps = $null }
+if ($null -ne $deps) {
+  $missing = @()
+  foreach ($name in @($deps.PSObject.Properties.Name)) {
+    if (-not $name) { continue }
+    $probe = Join-Path $ProfileDir ("node_modules\" + ($name -replace '/', '\'))
+    if (-not (Test-Path -LiteralPath $probe)) { $missing += $name }
   }
-  Warn '已把这些插件记进未同步清单（sync-notices.json），面板会一直提示到装好并重新拉取为止。'
+  $depCount = @($deps.PSObject.Properties.Name).Count
+  if ($missing.Count -eq 0) {
+    Ok "全部 $depCount 个插件依赖已就位"
+  } else {
+    Warn ("缺少 $($missing.Count) 个插件：" + ($missing -join ', '))
+    foreach ($nm in $missing) {
+      $why = '插件未安装到本机：拉取不会替你装依赖。'
+      if ($SkipInstall) { $why += '本次带了 -SkipInstall，pnpm install 被跳过；' }
+      $why += '在 profile 目录执行一次 pnpm install（或去掉 -SkipInstall 重跑本脚本），装好后重新拉取一次。'
+      Add-SyncNotice -Kind 'plugin-missing' -Path $nm -Reason $why
+    }
+    Warn '已把这些插件记进未同步清单（sync-notices.json），面板会一直提示到装好并重新拉取为止。'
+  }
+} else {
+  Warn '本机 profile\package.json 不可读或未声明 dependencies，跳过依赖计数自检（不影响其余恢复结果）'
 }
 
 # bundle 可解析性检查：清单里写了、本机却没有 → 启动期 entry loading 必挂（整个应用起不来，不是功能不可用）
@@ -1778,7 +1807,7 @@ if ($unresolved.Count -eq 0) {
          "②若是宿主绑定的实验性 bundle，直接删掉本机 profile\package.json 里那一行；" +
          "③确认无误后可加 -ForceBundles 跳过本检查（启动仍有崩溃风险）。")
   }
-  Warn "已加 -ForceBundles，跳过该检查（启动仍可能崩溃）"
+  Warn "已跳过 bundle 未解析的停止检查（指定了 -ForceBundles 或本次保留本机启动配置）"
 }
 $skillsDirCheck = if ($skillsDst) { $skillsDst } else { Join-Path $DshHome 'skills' }
 Ok "Skill 目录：$((Get-ChildItem -LiteralPath $skillsDirCheck -Directory -Force -ErrorAction SilentlyContinue | Measure-Object).Count) 个"
@@ -1786,6 +1815,7 @@ Ok "Skill 目录：$((Get-ChildItem -LiteralPath $skillsDirCheck -Directory -For
 $ApplyPartialReasons = @()
 if ($PreserveProfile -or -not $ProfileBootWritten) { $ApplyPartialReasons += "启动配置保留本机（来源 $ProfileSourceKind）" }
 if ($PromptStagedOnly) { $ApplyPartialReasons += '外平台提示词已暂存待审阅（未覆盖本机手写提示）' }
+if ($PatchOrLockSkipped) { $ApplyPartialReasons += '部分补丁 / lock 未写入（路径未确认或文件缺失）' }
 $applyStatus = if ($ApplyPartialReasons.Count -gt 0) { 'partial' } else { 'full' }
 $applySummary = [ordered]@{
   ok = $true
@@ -1799,7 +1829,11 @@ $applySummary = [ordered]@{
   at = (Get-Date).ToString('o')
 }
 $summaryJson = ((($applySummary | ConvertTo-Json -Depth 4) -replace "`r`n", "`n") + "`n")
-try { [IO.File]::WriteAllText((Join-Path $DshHome 'apply-last-result.json'), $summaryJson, (New-Object Text.UTF8Encoding($false, $false))) } catch { Warn ('写 apply-last-result.json 失败：' + $_.Exception.Message) }
+try {
+  $tmpSummary = Join-Path $DshHome 'apply-last-result.json.tmp'
+  [IO.File]::WriteAllText($tmpSummary, $summaryJson, (New-Object Text.UTF8Encoding($false, $false)))
+  Move-Item -LiteralPath $tmpSummary -Destination (Join-Path $DshHome 'apply-last-result.json') -Force
+} catch { Warn ('写 apply-last-result.json 失败：' + $_.Exception.Message) }
 if ($applyStatus -eq 'full') { Ok $applySummary.statusText } else { Warn $applySummary.statusText }
 Say ""
 Say "下一步：完全启动 DSH（不是重启窗口，要确认进程全部退出后再开）。"

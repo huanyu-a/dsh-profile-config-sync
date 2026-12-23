@@ -1668,7 +1668,7 @@ window.__ModuleLoader__.load({
           setPreview(r)
           const norm = {}
           for (const c of (r.conflicts || [])) {
-            if (c.choice) norm[c.index] = c.choice
+            if (c.choice) norm[c.index] = c.choice === 'custom' ? { mode: 'custom', text: c.customText || '' } : c.choice
           }
           setResolutions(norm)
           if (!r.hasConflicts) setEditText(r.mergedText || '')
@@ -1951,7 +1951,7 @@ window.__ModuleLoader__.load({
                 )),
             ),
             h('div', { style: { display: 'flex', gap: '4px', flexShrink: 0 } },
-              !it.binary && /(^|\/)AGENTS\.md$/i.test(it.path)
+              !it.binary && /^prompt\/(?:AGENTS\.md|(?:win32|darwin|linux)\/AGENTS\.md)$/.test(String(it.path).replace(/\\/g, '/'))
                 ? h('button', {
                   type: 'button',
                   style: it.choice === 'merge' ? S.btnPrimary : S.btn,

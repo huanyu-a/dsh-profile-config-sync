@@ -4820,6 +4820,9 @@ function handlePromptPreview(req, res, body, dshHome, config) {
     cloudText: cloudExpanded,
     localHash,
     cloudHash,
+    repoWriteHash: hashPromptText(repo && isFile(repoAbsForPromptRel(repo, sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform ? 'prompt/AGENTS.md' : sourcePath))
+      ? readFileSync(repoAbsForPromptRel(repo, sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform ? 'prompt/AGENTS.md' : sourcePath), 'utf8')
+      : ''),
     hasConflicts: r.hasConflicts,
     unresolvedCount: r.unresolvedCount,
     mergedText: r.text,
@@ -4846,6 +4849,16 @@ function handlePromptCommit(req, res, body, dshHome, config) {
   const v = validatePromptForCommit(body.mergedText)
   if (!v.ok) {
     sendJson(res, 400, { ok: false, code: 'invalid-merged', error: v.errors.join('；') })
+    return
+  }
+  // 提交前统一拦截未确认的 {{ROOT:...}} 占位符：preview 只返回提示，commit 绝不把字面量占位符写进生效提示
+  const missCommitTokens = missingTokens(String(body.mergedText))
+  if (missCommitTokens.length) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'missing-tokens',
+      error: t(`合并结果含未确认的占位符（${missCommitTokens.slice(0, 5).join('、')}），已拒绝写入；请先在「本机路径」确认后再预览合并`, `Merged prompt has unconfirmed tokens (${missCommitTokens.slice(0, 5).join(', ')}); nothing written. Confirm them in Local paths first.`),
+    })
     return
   }
 
@@ -4887,6 +4900,7 @@ function handlePromptCommit(req, res, body, dshHome, config) {
     if (!vr.ok) throw new Error(vr.errors.join('；'))
 
     const mergedCopy = join(baseDir, '合并-Merged', relItem)
+    const mergedExistedBefore = isFile(mergedCopy)
     const metaBackupDir = join(baseDir, '合并前记录-' + new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, ''))
     try {
       mkdirSync(metaBackupDir, { recursive: true })
@@ -4911,6 +4925,7 @@ function handlePromptCommit(req, res, body, dshHome, config) {
       })
       return
     } catch (error) {
+      if (!mergedExistedBefore && isFile(mergedCopy)) { try { rmSync(mergedCopy, { force: true }) } catch { /* 忽略 */ } }
       sendJson(res, 500, {
         ok: false,
         error: t(`保存合并结果失败，原文件与清单已保留/回滚：${(error && error.message) || error}`, `Failed to save merged result: ${(error && error.message) || error}`),
@@ -4932,6 +4947,14 @@ function handlePromptCommit(req, res, body, dshHome, config) {
       ok: false,
       code: 'stale',
       error: t('本机 AGENTS.md 在预览后已被修改，本次未写入；请重新生成预览', 'Local AGENTS.md changed since preview; nothing written. Please preview again'),
+    })
+    return
+  }
+  if (writeRepo && hex64.test(String(body.repoWriteHash || '')) && hashPromptText(repoWriteAbs && isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : '') !== body.repoWriteHash) {
+    sendJson(res, 409, {
+      ok: false,
+      code: 'stale',
+      error: t('仓库工作区的目标提示文件在预览后已被修改，本次未写入；请重新生成预览', 'Target repo prompt file changed since preview; nothing written. Please preview again'),
     })
     return
   }
@@ -5003,6 +5026,7 @@ function handlePromptCommit(req, res, body, dshHome, config) {
   }
 
   // 2) 严格原子写（失败绝不直写半截文件）；写仓库失败时回滚本机原文件
+  const localExistedBefore = isFile(localPath)
   const written = []
   try {
     writePromptAtomicSync(localPath, finalLocalText)
@@ -5023,8 +5047,13 @@ function handlePromptCommit(req, res, body, dshHome, config) {
     } catch (error) {
       let rolledBack = false
       try {
-        writePromptAtomicSync(localPath, curLocalRaw)
-        rolledBack = readFileSync(localPath, 'utf8') === curLocalRaw
+        if (localExistedBefore) {
+          writePromptAtomicSync(localPath, curLocalRaw)
+          rolledBack = readFileSync(localPath, 'utf8') === curLocalRaw
+        } else {
+          rmSync(localPath, { force: true })
+          rolledBack = !existsSync(localPath)
+        }
       } catch { rolledBack = false }
       sendJson(res, 500, {
         ok: false,

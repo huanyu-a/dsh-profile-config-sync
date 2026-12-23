@@ -951,7 +951,7 @@ export function mergeForeignPatch({ localPatch = '', foreignPatch = '', sharedMo
   }
   const sharedTrim = sharedModels && String(sharedModels).trim() ? String(sharedModels).trim() : ''
   const sharedBad = Boolean(sharedTrim && missingTokens(sharedTrim).length)
-  if (sharedBad) skippedEntries.push('共享 models 段含未确认占位符，保留本机模型段')
+  if (sharedBad) skippedEntries.push('models: 共享 models 段含未确认占位符，保留本机模型段')
   const shared = (!sharedBad && sharedTrim) ? sharedTrim : localParts.shared.map((e) => e.text).join('\n\n')
   const text = composePatch(localParts.preamble || foreignParts.preamble, machine, shared)
   return { text, skippedEntries, replaced: [...usedReplaced], appended: appended.length }
@@ -1757,6 +1757,7 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
   let files = 0, bytes = 0
   applyBackupDir = ''
   let bootProfileApplied = false
+  let foreignEntriesSkipped = false
   // 同步内容勾选：与 capture 同一套判定，别让「没勾的组」在 apply 侧又被铺回来
   const scope = readSyncScope(local.dshHome)
   const skippedByScope = []
@@ -1933,7 +1934,12 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         ctx: pctx,
         depNames: mergedDepNames,
       })
-      for (const s of merged.skippedEntries) skippedByScope.push(`profile/cordis.patch.yml: ${s}`)
+      if (merged.skippedEntries.length) foreignEntriesSkipped = true
+      for (const s of merged.skippedEntries) {
+        const line = s.startsWith('models:') ? `profile/models.yml: ${s.slice(7).trim()}` : `profile/cordis.patch.yml: ${s}`
+        skippedByScope.push(line)
+        skipped.push(line)
+      }
       if (dryRun) {
         skippedByScope.push(`profile/cordis.patch.yml: 将移植合并（覆盖 ${merged.replaced.length} 项、新增 ${merged.appended} 项，dryRun 不写盘）`)
       } else if (merged.text !== livePatchText) {
@@ -2451,6 +2457,7 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
 
   const partialReasons = []
   if (pendingMissing.length) partialReasons.push(`${pendingMissing.length} 个文件含待确认路径未铺开（已在面板「本机路径」列出）`)
+  if (foreignEntriesSkipped) partialReasons.push('部分补丁/模型条目因路径不可移植或未确认占位符保留本机版本')
   if (!bootProfileApplied) partialReasons.push('本机启动配置保留（未覆盖本机 package.json / 机器补丁）')
   if (skippedByScope.some((x) => x.includes('prompt-from-cloud/AGENTS.md') && x.includes('保留本机提示'))) {
     partialReasons.push('外平台提示词已暂存待审阅（未覆盖本机提示）')
@@ -2833,13 +2840,13 @@ function assertSafeInitDirectory(repoRoot, { hasDotGit = false } = {}) {
   // ② skills/extra/... 这类镜像目录：必须在已 git init 目录里、且根目录的 sync-engine.mjs 与当前引擎
   //    逐字节 sha256 相同（确系本插件上次写出的文件），同时目录内所有文件都通过凭据扫描才放行。
   // 普通非同步目录（哪怕塞了一个同名脚本）不含真实执行体时不满足②，一律拒绝。
-  const runnerPresent = isFile(join(repoRoot, 'sync-engine.mjs')) || isFile(join(repoRoot, 'apply.ps1'))
   let exactEngineRunner = false
   try {
     const selfPath = fileURLToPath(import.meta.url)
     exactEngineRunner = isFile(join(repoRoot, 'sync-engine.mjs'))
       && fileHash(join(repoRoot, 'sync-engine.mjs')) === fileHash(selfPath)
   } catch { exactEngineRunner = false }
+  const runnerPresent = exactEngineRunner
 
   const settingsIds = new Set(SETTINGS_SOURCES.map((e) => e.id))
   const profileLeaves = new Set(['package.json', 'cordis.patch.yml', 'cordis.yml', 'pnpm-lock.yaml', 'package-lock.json', 'pnpm-workspace.yaml', 'host-contract.json', 'models.yml'])
@@ -2941,10 +2948,28 @@ function probeRemoteGitBranches(remoteUrl, env) {
  * 在临时 bare 目录里按显式 refspec `+refs/heads/<b>:refs/heads/<b>` fetch，避免本机没有 tracking ref 导致后续 lease 报错。
  * 返回 { ok, files, defaultBranch, branches, error }：默认分支有内容优先返回其文件数；默认分支空时看其它分支（最多 4 个）。
  */
+function resolveEmptyRemoteDefaultBranch(remoteUrl, env) {
+  // 完全空（0 提交）的裸仓库 ls-remote 不输出 unborn HEAD；临时 clone 空仓库可从 HEAD symbolic-ref 精确读到远端预设默认分支
+  const gitBin = process.env.DSH_SYNC_GIT || 'git'
+  const tmp = mkdtempSync(join(tmpdir(), 'dcs-empty-head-'))
+  try {
+    const r = spawnSync(gitBin, ['clone', '--quiet', remoteUrl, tmp], { encoding: 'utf8', timeout: 30000, env: env ? { ...process.env, ...env } : process.env })
+    if (r.status === 0) {
+      const s = spawnSync(gitBin, ['-C', tmp, 'symbolic-ref', 'HEAD'], { encoding: 'utf8', timeout: 10000 })
+      const m = /refs\/heads\/([^\s]+)/.exec(s.stdout || '')
+      if (m) return m[1]
+    }
+  } catch { /* 回退 main */ } finally {
+    try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  }
+  return 'main'
+}
+
 function countRemoteBranchFiles(remoteUrl, env) {
+  const gitBin = process.env.DSH_SYNC_GIT || 'git'
   const probe = probeRemoteGitBranches(remoteUrl, env)
   if (!probe.ok) return { ok: false, error: probe.error }
-  if (!probe.branches.length) return { ok: true, files: 0, defaultBranch: '', branches: [], branchOids: {} }
+  if (!probe.branches.length) return { ok: true, files: 0, defaultBranch: probe.defaultBranch || resolveEmptyRemoteDefaultBranch(remoteUrl, env), branches: [], branchOids: {} }
   const ordered = [...probe.branches].sort((a, b) => {
     const rank = (n) => (n === (probe.defaultBranch || '') ? 0 : n === 'main' ? 1 : 2)
     return rank(a.name) - rank(b.name)
@@ -2953,24 +2978,24 @@ function countRemoteBranchFiles(remoteUrl, env) {
   for (const b of probe.branches) branchOids[b.name] = b.oid
   const tmp = mkdtempSync(join(tmpdir(), 'dcs-tree-probe-'))
   try {
-    const initR = spawnSync('git', ['init', '--bare', '--quiet', tmp], { encoding: 'utf8', timeout: 20000 })
+    const initR = spawnSync(gitBin, ['init', '--bare', '--quiet', tmp], { encoding: 'utf8', timeout: 20000 })
     if (initR.status !== 0) return { ok: false, error: '临时探测仓库初始化失败' }
     let anyFetchOk = false
     for (const b of ordered.slice(0, 4)) {
       const refspec = `+refs/heads/${b.name}:refs/heads/${b.name}`
-      const f1 = spawnSync('git', ['-C', tmp, 'fetch', '--depth', '1', '--no-tags', '--filter=blob:none', remoteUrl, refspec], {
+      const f1 = spawnSync(gitBin, ['-C', tmp, 'fetch', '--depth', '1', '--no-tags', '--filter=blob:none', remoteUrl, refspec], {
         encoding: 'utf8', timeout: 60000, env: env ? { ...process.env, ...env } : process.env,
       })
       let fetched = f1.status === 0
       if (!fetched) {
-        const f2 = spawnSync('git', ['-C', tmp, 'fetch', '--depth', '1', '--no-tags', remoteUrl, refspec], {
+        const f2 = spawnSync(gitBin, ['-C', tmp, 'fetch', '--depth', '1', '--no-tags', remoteUrl, refspec], {
           encoding: 'utf8', timeout: 60000, env: env ? { ...process.env, ...env } : process.env,
         })
         fetched = f2.status === 0
       }
       if (!fetched) continue
       anyFetchOk = true
-      const lt = spawnSync('git', ['-C', tmp, 'ls-tree', '-r', '--name-only', `refs/heads/${b.name}`], { encoding: 'utf8', timeout: 20000 })
+      const lt = spawnSync(gitBin, ['-C', tmp, 'ls-tree', '-r', '--name-only', `refs/heads/${b.name}`], { encoding: 'utf8', timeout: 20000 })
       if (lt.status !== 0) continue
       const cnt = String(lt.stdout || '').split('\n').filter((x) => x.trim()).length
       if (cnt > 0 || b.name === ordered[0].name) {
@@ -3004,6 +3029,31 @@ function ensureGitInfoExclude(repoRoot) {
 }
 
 /**
+ * 提交前凭据门禁（与 sync.ps1 提交前凭据闸对齐）：扫描暂存区所有待提交文件（含文件名规则与内容规则），
+ * 只要有一个文件疑似私钥/令牌，就不提交不推送。防 capture 之外的预置文件被 git add 带进 commit。
+ */
+function assertNoSecretInStagedFiles(repoRoot, envExtra) {
+  const r = gitRun(repoRoot, ['-c', 'core.quotepath=false', 'diff', '--cached', '--name-only', '-z', '--diff-filter=ACMR'], 60000, envExtra)
+  if (r.code !== 0) return { ok: false, error: `读取暂存文件清单失败：${r.err || r.error}` }
+  const bad = []
+  for (const rel of String(r.out || '').split('\0').filter(Boolean)) {
+    if (rel.startsWith('/') || rel.split('/').some((seg) => seg === '..')) { bad.push(rel); continue }
+    const full = join(repoRoot, ...rel.split('/'))
+    try {
+      if (!isFile(full)) continue
+      const st = statSync(full)
+      if (st.size > 100 * 1024 * 1024) { bad.push(`${rel}（超大文件 >100MB）`); continue }
+      const sample = readSampleLation(full, st.size)
+      if (hasSecretLeak(rel, sample)) bad.push(rel)
+    } catch { /* 读不到的由 git 自己处理 */ }
+  }
+  if (bad.length) {
+    return { ok: false, error: `提交前凭据门禁拦截：暂存区含 ${bad.length} 个疑似凭据/密钥/超限文件（${bad.slice(0, 5).join('、')}），已取消提交与推送，远端未改动` }
+  }
+  return { ok: true }
+}
+
+/**
  * 为 CLI push / pull 准备本机 git 仓库（在 capture 与 git init 之前做远端探测与门禁）。
  * 统一按 `rev-parse --verify HEAD` 判「本机是否已有提交」：手工 git init 过但没 commit 的目录同样要走空仓库校验。
  */
@@ -3034,6 +3084,7 @@ function ensureGitRepoForSync(repoRoot, { dshHome, remoteUrl = '', env = null, m
   }
 
   let leaseInfo = null
+  let pushTargetBranch = ''
   if (mode === 'push') {
     // 在 git init 与 capture 之前探测远端树文件数：云端非空或连不上都绝不落 .git / 提交残留
     const cnt = countRemoteBranchFiles(url, env)
@@ -3041,7 +3092,8 @@ function ensureGitRepoForSync(repoRoot, { dshHome, remoteUrl = '', env = null, m
     if (cnt.files > 0) {
       return { ok: false, error: `云端仓库已有内容（分支树约 ${cnt.files} 个文件，非空仓库），不能在本机空仓库上直接初始化推送覆盖：请先点「拉取」把云端拉下来` }
     }
-    const targetBranch = cnt.defaultBranch || 'main'
+    const targetBranch = (cnt.defaultBranch && (!cnt.branches || !cnt.branches.length || cnt.branches.includes(cnt.defaultBranch))) ? cnt.defaultBranch : (cnt.branches && cnt.branches.length ? cnt.branches[0] : (cnt.defaultBranch || 'main'))
+    pushTargetBranch = targetBranch
     if (cnt.branches && cnt.branches.length) {
       const oid = cnt.branchOids && cnt.branchOids[targetBranch]
       if (oid) leaseInfo = { branch: targetBranch, oid }
@@ -3065,7 +3117,7 @@ function ensureGitRepoForSync(repoRoot, { dshHome, remoteUrl = '', env = null, m
   ensureGitInfoExclude(repoRoot)
 
   if (mode === 'push') {
-    let wantBranch = leaseInfo ? leaseInfo.branch : ''
+    let wantBranch = leaseInfo ? leaseInfo.branch : pushTargetBranch
     if (!wantBranch) {
       const defCfg = gitRun(repoRoot, ['config', '--get', 'init.defaultBranch'], 15000, env)
       wantBranch = (defCfg.code === 0 && defCfg.out.trim()) ? defCfg.out.trim() : 'main'
@@ -3291,6 +3343,8 @@ export async function runCli(argv) {
         if (!own.ok) { console.error(own.error); return 1 }
         const add = gitRun(repoRoot, ['add', '-A'], 300000, gitEnv)
         if (add.code !== 0) { console.error(`git add 失败：${add.err || add.error}`); return 1 }
+        const secretGate = assertNoSecretInStagedFiles(repoRoot, gitEnv)
+        if (!secretGate.ok) { console.error(`[!] ${secretGate.error}`); return 1 }
         const dirty = gitRun(repoRoot, ['status', '--porcelain'], 60000, gitEnv)
         if (dirty.code !== 0) { console.error(`git status 失败：${dirty.err || dirty.error}`); return 1 }
         const changed = dirty.out ? dirty.out.split(/\r?\n/).filter(Boolean).length : 0
@@ -3423,7 +3477,8 @@ export async function runCli(argv) {
       const r = apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName, dryRun })
       for (const wItem of r.written) console.log(`  > ${wItem}`)
       for (const s of r.skipped) console.log(`  - 跳过 ${s}`)
-      for (const s of r.skippedByScope.filter((s) => s.startsWith('profile:'))) console.log(`  [!] ${s}`)
+      for (const s of r.skippedByScope.filter((s) => /^(profile|prompt)(\/|:)/.test(s))) console.log(`  [!] ${s}`)
+      for (const s of r.skipped.filter((s) => /profile|prompt/.test(String(s)))) console.log(`  - 未铺：${s}`)
       for (const e of r.errors) console.error(`  [!] ${e}`)
       if (r.backupDir) console.log(`  被覆盖的本机文件已留底：${r.backupDir}`)
       console.log(`apply 完成：写入 ${r.written.length} 项 / ${r.files} 个文件，跳过 ${r.skipped.length} 项`)
