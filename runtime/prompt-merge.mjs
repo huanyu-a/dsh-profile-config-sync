@@ -438,11 +438,37 @@ export function serializePromptSections(sections) {
   return `${promptPreambleLines().join('\n')}\n\n${blocks.join('\n\n')}\n`
 }
 
-/** capture 用（token 形态文本进出）：只更新本机平台段；本机已结构化时也更新通用段，保留对方平台段。 */
-export function mergePromptForCapture({ repoText = '', localText = '', localPlatform = '', repoPlatform = '' } = {}) {
+/** 仓库某平台段为空且旧平台分区 prompt/<lane>/AGENTS.md 有内容时，把旧分区正文并入该平台段一次。 */
+function applyLegacyPromptSections(base, legacyPrompts) {
+  const out = { ...(base || {}) }
+  const lp = legacyPrompts && typeof legacyPrompts === 'object' ? legacyPrompts : {}
+  for (const laneKey of ['darwin', 'win32', 'linux']) {
+    if (out[laneKey] && String(out[laneKey]).trim()) continue
+    const raw = typeof lp[laneKey] === 'string' ? lp[laneKey] : ''
+    if (!raw.trim()) continue
+    const parsed = parsePromptSections(raw, { fallbackPlatform: laneKey })
+    const body = parsed.sections[laneKey] || ''
+    if (body.trim()) out[laneKey] = body
+  }
+  return out
+}
+
+export function promptSectionShortLabel(key) {
+  switch (key) {
+    case 'common': return '通用规则段 (common)'
+    case 'darwin': return 'macOS 专属段 (darwin)'
+    case 'win32': return 'Windows 专属段 (win32)'
+    case 'linux': return 'Linux 专属段 (linux)'
+    default: return String(key || '')
+  }
+}
+
+/** capture 用（token 形态文本进出）：旧分区补空段 → 更新本机平台段/通用段，保留对方平台段。 */
+export function mergePromptForCapture({ repoText = '', localText = '', localPlatform = '', repoPlatform = '', legacyPrompts = {} } = {}) {
   const rp = parsePromptSections(repoText, { fallbackPlatform: repoPlatform })
   const lp = parsePromptSections(localText, { fallbackPlatform: localPlatform })
-  const out = { ...rp.sections }
+  const base = applyLegacyPromptSections(rp.sections, legacyPrompts)
+  const out = { ...base }
   const localKey = normalizePromptPlatform(localPlatform) || 'common'
   out[localKey] = lp.sections[localKey] || ''
   if (lp.structured) out.common = lp.sections.common || ''
@@ -450,12 +476,27 @@ export function mergePromptForCapture({ repoText = '', localText = '', localPlat
 }
 
 /** apply 用（本机已展开占位符的文本进出）：仓库非空段优先，本机非空但仓库为空的段保留不丢。 */
-export function mergePromptForApply({ repoText = '', localText = '', localPlatform = '', repoPlatform = '' } = {}) {
+export function mergePromptForApply({ repoText = '', localText = '', localPlatform = '', repoPlatform = '', legacyPrompts = {} } = {}) {
   const rp = parsePromptSections(repoText, { fallbackPlatform: repoPlatform })
   const lp = parsePromptSections(localText, { fallbackPlatform: localPlatform })
+  const baseRepo = applyLegacyPromptSections(rp.sections, legacyPrompts)
   const out = {}
   for (const k of PROMPT_PLATFORM_KEYS) {
-    out[k] = (rp.sections[k] || '') || (lp.sections[k] || '')
+    out[k] = (baseRepo[k] || '') || (lp.sections[k] || '')
   }
   return serializePromptSections(out)
+}
+
+/** apply 实际用仓库段替换掉的「本机非空且内容不同」的段 key 列表（忽略纯反/正斜杠与 CRLF 差异，防误报）。 */
+export function getPromptOverwrittenSections({ repoText = '', localText = '', localPlatform = '', repoPlatform = '', legacyPrompts = {} } = {}) {
+  const rp = applyLegacyPromptSections(parsePromptSections(repoText, { fallbackPlatform: repoPlatform }).sections, legacyPrompts)
+  const lp = parsePromptSections(localText, { fallbackPlatform: localPlatform }).sections
+  const norm = (s) => String(s || '').replace(/\\/g, '/').replace(/\r\n/g, '\n').trim()
+  const hit = []
+  for (const k of PROMPT_PLATFORM_KEYS) {
+    const r = rp[k] || ''
+    const l = lp[k] || ''
+    if (r.trim() && l.trim() && norm(r) !== norm(l)) hit.push(k)
+  }
+  return hit
 }

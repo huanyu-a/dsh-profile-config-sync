@@ -1887,11 +1887,37 @@ function ConvertTo-PromptSectionsText($sections) {
   return ($pre + "`n`n" + ([string[]]$blocks.ToArray() -join "`n`n") + "`n")
 }
 
-function Merge-PromptForCapture([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '') {
+function Add-PromptLegacySections($base, $legacyPrompts) {
+  $out = [ordered]@{}
+  if ($null -ne $base) { foreach ($k in $base.Keys) { $out[$k] = $base[$k] } }
+  foreach ($laneKey in @('darwin', 'win32', 'linux')) {
+    if ($out[$laneKey] -and ([string]$out[$laneKey]).Trim()) { continue }
+    $raw = ''
+    if ($null -ne $legacyPrompts -and $null -ne $legacyPrompts[$laneKey]) { $raw = [string]$legacyPrompts[$laneKey] }
+    if (-not $raw.Trim()) { continue }
+    $parsed = ConvertFrom-PromptSections $raw $laneKey
+    $body = $parsed.Sections[$laneKey]
+    if ($body -and $body.Trim()) { $out[$laneKey] = $body }
+  }
+  return @{ Sections = $out }
+}
+
+function Get-PromptSectionShortLabel([string]$key) {
+  switch ($key) {
+    'common' { return '通用规则段 (common)' }
+    'darwin' { return 'macOS 专属段 (darwin)' }
+    'win32' { return 'Windows 专属段 (win32)' }
+    'linux' { return 'Linux 专属段 (linux)' }
+    default { return [string]$key }
+  }
+}
+
+function Merge-PromptForCapture([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
   $rp = ConvertFrom-PromptSections $repoText $repoPlatform
   $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $base = (Add-PromptLegacySections $rp.Sections $legacyPrompts).Sections
   $out = @{}
-  foreach ($k in $rp.Sections.Keys) { $out[$k] = $rp.Sections[$k] }
+  foreach ($k in $base.Keys) { $out[$k] = $base[$k] }
   $localKey = Get-PromptPlatformKey $localPlatform
   if (-not $localKey) { $localKey = 'common' }
   $lv = ''
@@ -1905,14 +1931,31 @@ function Merge-PromptForCapture([string]$repoText, [string]$localText, [string]$
   return (ConvertTo-PromptSectionsText $out)
 }
 
-function Merge-PromptForApply([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '') {
+function Merge-PromptForApply([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
   $rp = ConvertFrom-PromptSections $repoText $repoPlatform
   $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $baseRepo = (Add-PromptLegacySections $rp.Sections $legacyPrompts).Sections
   $out = [ordered]@{}
   foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
-    $r = $rp.Sections[$k]
+    $r = $baseRepo[$k]
     $l = $lp.Sections[$k]
     if ($r) { $out[$k] = $r } elseif ($l) { $out[$k] = $l }
   }
   return (ConvertTo-PromptSectionsText $out)
+}
+
+function Get-PromptOverwrittenSections([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
+  $rp0 = ConvertFrom-PromptSections $repoText $repoPlatform
+  $rp = (Add-PromptLegacySections $rp0.Sections $legacyPrompts).Sections
+  $lp = (ConvertFrom-PromptSections $localText $localPlatform).Sections
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $r = [string]$rp[$k]
+    $l = [string]$lp[$k]
+    if (-not $r.Trim() -or -not $l.Trim()) { continue }
+    $rn = ($r -replace '\\', '/').Trim()
+    $ln = ($l -replace '\\', '/').Trim()
+    if ($rn -ne $ln) { $list.Add($k) }
+  }
+  return @{ Items = $list }
 }

@@ -39,7 +39,7 @@ import { extraSkipReason, listPluginDataSlots, looksSecretFile, readExtraConfig 
 import { SETTINGS_SOURCES, settingsSourcePath, zeroVolatileFields } from './settings-sources.mjs'
 import { zipBuild, zipExtract } from './zip.mjs'
 import { portPackageJson, portWorkspaceRegistry, portAgentsMd, translatePortableText, translateWinPath, readPortConfig, portContext, hasWindowsPathMarkers, isValidDepName } from './porting.mjs'
-import { mergePromptForCapture, mergePromptForApply, inferPromptSourcePlatform } from './prompt-merge.mjs'
+import { mergePromptForCapture, mergePromptForApply, getPromptOverwrittenSections, promptSectionShortLabel, inferPromptSourcePlatform } from './prompt-merge.mjs'
 
 /** 占位符：仓库里存这些，落地时展开成本机路径。 */
 export const TOKENS = {
@@ -1358,7 +1358,17 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
             const repoExisting = isFile(dst) ? readFileSync(dst, 'utf8').replace(/^\uFEFF/, '') : ''
             const localOs = local.os || PLATFORM_LANE
             const repoPlat = inferPromptSourcePlatform(repoExisting, priorRepoContractOs, priorRepoContractFamily, localOs)
-            const out = mergePromptForCapture({ repoText: repoExisting, localText: localToken, localPlatform: localOs, repoPlatform: repoPlat })
+            const legacyPrompts = {}
+            for (const lane of ['darwin', 'win32', 'linux']) {
+              const laneFile = join(repoRoot, 'prompt', lane, 'AGENTS.md')
+              if (isFile(laneFile)) {
+                try {
+                  const t = readFileSync(laneFile, 'utf8').replace(/^\uFEFF/, '')
+                  if (t.trim()) legacyPrompts[lane] = t
+                } catch { /* 读不到旧分区不挡本次抓取 */ }
+              }
+            }
+            const out = mergePromptForCapture({ repoText: repoExisting, localText: localToken, localPlatform: localOs, repoPlatform: repoPlat, legacyPrompts })
             if (repoExisting !== out) {
               mkdirSync(dirname(dst), { recursive: true })
               writeFileSync(dst, out, 'utf8')
@@ -1792,7 +1802,8 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     return portCtx
   }
   if (foreign.foreign) getPortCtx()
-  const written = [], skipped = [], errors = [], conflicts = []
+  const written = [], skipped = [], errors = [], conflicts = [], warnings = []
+  const promptOverwriteItems = []
   let files = 0, bytes = 0
   applyBackupDir = ''
   let bootProfileApplied = false
@@ -2320,7 +2331,20 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         // 平台分区共存（用户确认的设计）：Mac 与 Windows 专属规则同时保留在提示文件各平台段内，
         // 由 Agent 判断自己当前系统只遵循对应段落；本机非空但仓库尚无的段也保留不丢，不再整份互顶。
         const repoPlat = inferPromptSourcePlatform(rawPrompt, (snapshot.contract && snapshot.contract.os) || '', (snapshot.contract && snapshot.contract.platformFamily) || '', PLATFORM_LANE)
-        const finalPrompt = mergePromptForApply({ repoText: rawPrompt, localText: liveText, localPlatform: PLATFORM_LANE, repoPlatform: repoPlat })
+        const legacyPrompts = {}
+        const usedLegacyLanes = []
+        for (const lane of ['darwin', 'win32', 'linux']) {
+          const laneFile = join(repoRoot, 'prompt', lane, 'AGENTS.md')
+          if (isFile(laneFile) && laneFile !== pickedPrompt.abs) {
+            try {
+              const t = expandTokenText(readFileSync(laneFile, 'utf8').replace(/^\uFEFF/, ''), roots)
+              if (t.trim()) { legacyPrompts[lane] = t; usedLegacyLanes.push(lane) }
+            } catch { /* 旧分区读取失败不挡本次 apply */ }
+          }
+        }
+        const mergeOpts = { repoText: rawPrompt, localText: liveText, localPlatform: PLATFORM_LANE, repoPlatform: repoPlat, legacyPrompts }
+        const finalPrompt = mergePromptForApply(mergeOpts)
+        const overKeys = getPromptOverwrittenSections(mergeOpts)
         const promptMissing = missingTokens(finalPrompt)
         if (promptMissing.length) {
           skipped.push(`prompt/AGENTS.md: 待确认路径 ${promptMissing.join(', ')}（已保留本机提示）`)
@@ -2335,6 +2359,19 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
             backupContentBeforeWrite(finalPrompt, live, local.dshHome, errors)
             writeFileSync(live, finalPrompt, 'utf8')
             written.push(`AGENTS.md（平台分区共存合并，${pickedPrompt.rel}）`)
+            if (overKeys.length) {
+              const labels = overKeys.map(promptSectionShortLabel).join('、')
+              const bkFile = applyBackupDir ? join(applyBackupDir, 'AGENTS.md') : ''
+              warnings.push(`本机 AGENTS.md 的 ${labels} 含与云端不同的未同步改动，本次已被云端版本替换（原文件已备份${bkFile ? '到 ' + bkFile : ''}；如需保留请先推送或使用合并工具）`)
+              promptOverwriteItems.push({
+                repo: 'prompt/AGENTS.md', src: live,
+                label: `AGENTS.md（本机未同步段被云端替换：${labels}）`,
+                backup: bkFile,
+              })
+            }
+          }
+          if (usedLegacyLanes.length) {
+            skippedByScope.push(`prompt/AGENTS.md: 已将旧平台分区提示（${usedLegacyLanes.map((l) => `prompt/${l}/AGENTS.md`).join('、')}）的空缺平台段并入共存`)
           }
           skippedByScope.push(`prompt/AGENTS.md: 已按平台分区共存应用（来源 ${pickedPrompt.rel}；macOS/Windows 专属段同时保留，Agent 按当前系统读取对应段）`)
         }
@@ -2502,11 +2539,28 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     backupDir: applyBackupDir,
     at: new Date().toISOString(),
   }
+  applySummary.promptOverwritten = promptOverwriteItems.length ? promptOverwriteItems[0].label : ''
+  applySummary.promptNote = warnings.join('；')
   if (!dryRun) {
+    // 与本机 PowerShell 侧共用同一 schema：{ at, total, items: [{ repo, src, label, backup }] }，面板「被覆盖配置」卡直接可读
+    try {
+      const ovFile = join(local.dshHome, 'config-sync-overwrite.json')
+      let prevItems = []
+      try {
+        const d = JSON.parse(readFileSync(ovFile, 'utf8'))
+        if (d && Array.isArray(d.items)) prevItems = d.items.filter((it) => it && it.repo !== 'prompt/AGENTS.md')
+      } catch { prevItems = [] }
+      const mergedItems = [...prevItems, ...promptOverwriteItems]
+      if (mergedItems.length) {
+        writeFileSync(ovFile, JSON.stringify({ at: new Date().toISOString(), total: mergedItems.length, items: mergedItems }, null, 2) + '\n', 'utf8')
+      } else if (existsSync(ovFile)) {
+        rmSync(ovFile, { force: true })
+      }
+    } catch { /* 覆盖报告写失败不影响已备份的主流程 */ }
     try { writeFileSync(join(local.dshHome, 'apply-last-result.json'), JSON.stringify(applySummary, null, 2) + '\n', 'utf8') } catch { /* 摘要文件写不进去不影响主结果 */ }
   }
 
-  return { ok: errors.length === 0, written, skipped, errors, conflicts, files, bytes, local, backupDir: applyBackupDir, skippedByScope, summary: applySummary }
+  return { ok: errors.length === 0, written, skipped, errors, conflicts, warnings, files, bytes, local, backupDir: applyBackupDir, skippedByScope, summary: applySummary }
 }
 
 /**

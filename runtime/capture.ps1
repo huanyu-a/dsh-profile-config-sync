@@ -922,7 +922,14 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
     $localToken = ConvertTo-TokenText $mineP.Text $promptCapRoots
     $repoExisting = if (Test-Path -LiteralPath $dstPromptRepo) { Get-RepoText $dstPromptRepo } else { '' }
     $repoPlat = Get-PromptSourcePlatform $repoExisting $PriorRepoContractOs $PriorRepoContractFamily 'win32'
-    $mergedToken = Merge-PromptForCapture -repoText $repoExisting -localText $localToken -localPlatform 'win32' -repoPlatform $repoPlat
+    $legacyPromptsCap = @{}
+    foreach ($ln in @('darwin', 'win32', 'linux')) {
+      $lnFile = Join-Path $RepoRoot ("prompt\" + $ln + "\AGENTS.md")
+      if (Test-Path -LiteralPath $lnFile) {
+        try { $lt = Get-RepoText $lnFile; if ($lt.Trim()) { $legacyPromptsCap[$ln] = $lt } } catch { }
+      }
+    }
+    $mergedToken = Merge-PromptForCapture -repoText $repoExisting -localText $localToken -localPlatform 'win32' -repoPlatform $repoPlat -legacyPrompts $legacyPromptsCap
     if ((Test-Path -LiteralPath $dstPromptRepo) -and ((Get-RepoText $dstPromptRepo) -ceq $mergedToken)) {
       Say ("  =  prompt\" + $f + "（无变化）")
     } else {

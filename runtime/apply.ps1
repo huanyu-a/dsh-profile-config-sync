@@ -803,6 +803,8 @@ $PreserveProfile = ($ProfileSourceKind -eq 'none' -or $ProfileSourceKind -eq 'fo
 $foreignPlatform = ($ProfileSourceKind -eq 'foreign-lane')
 $ProfileBootWritten = $false
 $PromptStagedOnly = $false
+$script:PromptOverwrittenLabels = @()
+$script:PromptOverwrittenText = ''
 if ($contractState -eq 'ok') {
   if (($contractFamily -and $contractFamily -ne 'windows') -or ($contractOs -and ($contractOs -ne 'win32' -and $contractOs -ne 'windows'))) { $foreignPlatform = $true }
 }
@@ -1150,7 +1152,18 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
       $beforePrompt = ''
       if (Test-Path -LiteralPath $dstPrompt) { try { $beforePrompt = Read-TextPreserveBom $dstPrompt } catch { $beforePrompt = '' } }
       $repoPlat = Get-PromptSourcePlatform $expandedPrompt $contractOs $contractFamily 'win32'
-      $mergedPrompt = Merge-PromptForApply -repoText $expandedPrompt -localText $beforePrompt -localPlatform 'win32' -repoPlatform $repoPlat
+      $legacyPrompts = @{}
+      foreach ($ln in @('darwin', 'win32', 'linux')) {
+        $lnFile = Join-Path $RepoRoot ("prompt\" + $ln + "\AGENTS.md")
+        if (($lnFile -ne $src) -and (Test-Path -LiteralPath $lnFile)) {
+          try {
+            $lt = Expand-TokenText ([IO.File]::ReadAllText($lnFile).TrimStart([char]0xFEFF)) $promptRoots
+            if ($lt.Trim()) { $legacyPrompts[$ln] = $lt }
+          } catch { }
+        }
+      }
+      $mergedPrompt = Merge-PromptForApply -repoText $expandedPrompt -localText $beforePrompt -localPlatform 'win32' -repoPlatform $repoPlat -legacyPrompts $legacyPrompts
+      $overKeys = (Get-PromptOverwrittenSections -repoText $expandedPrompt -localText $beforePrompt -localPlatform 'win32' -repoPlatform $repoPlat -legacyPrompts $legacyPrompts).Items
       $mergedMissing = @(Get-MissingTokens $mergedPrompt)
       if ($mergedMissing.Count -gt 0) {
         Warn ("跳过 AGENTS.md：合并后仍需先确认路径 " + ($mergedMissing -join '、') + "（本机原文件未改动）")
@@ -1159,6 +1172,14 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
       } else {
         Write-TextPreserveBom $dstPrompt $mergedPrompt
         Ok "已写入 AGENTS.md（macOS 与 Windows 专属规则分区共存：Agent 按当前系统只遵循对应段落，覆盖前已备份）"
+        $overLabels = New-Object System.Collections.Generic.List[string]
+        foreach ($kSec in $overKeys) { $overLabels.Add((Get-PromptSectionShortLabel $kSec)) }
+        if ($overLabels.Count -gt 0) {
+          $script:PromptOverwrittenLabels = $overLabels.ToArray()
+          $bkP = Join-Path $BackupDir 'AGENTS.md'
+          $script:PromptOverwrittenText = ("本机 AGENTS.md 的 " + ($overLabels.ToArray() -join '、') + " 含与云端不同的未同步改动，本次已被云端版本替换（原文件已备份到 " + $bkP + "；如需保留本机改动请先「推送」再拉取或使用面板合并）")
+          Warn $script:PromptOverwrittenText
+        }
       }
     } else {
       $dstPrompt = Join-Path $DshHome $f
@@ -1302,6 +1323,9 @@ if ($pendingItems.Count -gt 0) {
 }
 # 覆盖报告：本机这些文件在本次拉取里被仓库版本整份盖掉了（备份路径一并写进去，方便回退）
 $overwriteReport = Join-Path $DshHome 'config-sync-overwrite.json'
+if ($script:PromptOverwrittenLabels -and @($script:PromptOverwrittenLabels).Count -gt 0) {
+  [void]$overwriteItems.Add([pscustomobject][ordered]@{ repo = 'prompt\AGENTS.md'; src = (Join-Path $DshHome 'AGENTS.md'); label = ('AGENTS.md（本机未同步段被云端替换：' + ($script:PromptOverwrittenLabels -join '、') + '）'); backup = (Join-Path $BackupDir 'AGENTS.md') })
+}
 if ($overwriteItems.Count -gt 0) {
   $ovObj = [ordered]@{
     at    = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -1842,6 +1866,8 @@ $applySummary = [ordered]@{
   profileBootWritten = [bool]$ProfileBootWritten
   profileSourceKind = $ProfileSourceKind
   promptStagedOnly = [bool]$PromptStagedOnly
+  promptOverwritten = @($script:PromptOverwrittenLabels)
+  promptNote = [string]$script:PromptOverwrittenText
   backupDir = $BackupDir
   at = (Get-Date).ToString('o')
 }
