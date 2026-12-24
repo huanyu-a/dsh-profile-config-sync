@@ -27,7 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   downloadRepo, normalizeWebdav, secretSkipReason, testConnection, uploadRepo,
-  listLocalFiles, archiveLocalConflictBackups, purgeConflictBackupsFromCloud,
+  listLocalFiles, archiveLocalConflictBackups, purgeConflictBackupsFromCloud, runWebdavCli,
 } from '../runtime/webdav.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -380,6 +380,41 @@ try {
       && !existsSync(join(repoCf, 'prompt', 'AGENTS.md.conflict-1797430048092'))
       && existsSync(join(repoCf, 'settings', 'conflict-notes.json')),
       `moved1=${JSON.stringify(arch1.moved)} errors=${JSON.stringify(arch1.errors)}`)
+
+    // ④ uploadRepo 过滤共享根已就绪时的旧分区 prompt/<lane>/AGENTS.md（无共享根时仍允许旧分区迁移兜底）
+    const wLane = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'lane-clean', syncMode: 'webdav' })
+    const repoLane = join(stage, 'repoLane')
+    put(repoLane, 'prompt/AGENTS.md', 'shared root prompt')
+    put(repoLane, 'prompt/darwin/AGENTS.md', 'stale legacy prompt')
+    await uploadRepo(wLane, repoLane)
+    const repoLaneOnlyReal = join(stage, 'repoLaneOnlyReal')
+    put(repoLaneOnlyReal, 'prompt/win32/AGENTS.md', 'legacy only prompt')
+    await uploadRepo(wLane, repoLaneOnlyReal)
+    check('共享根非空时旧分区提示不重复上传，无共享根时旧分区仍可兜底上传',
+      existsSync(join(davRoot, 'lane-clean', 'prompt', 'AGENTS.md'))
+      && !existsSync(join(davRoot, 'lane-clean', 'prompt', 'darwin', 'AGENTS.md'))
+      && existsSync(join(davRoot, 'lane-clean', 'prompt', 'win32', 'AGENTS.md')))
+
+    // ⑤ PowerShell sync.ps1 实际调用的 runWebdavCli('upload')：归档本地 .conflict-* 并清云端历史 .conflict-*
+    const cliHome = join(stage, 'cliHome')
+    mkdirSync(cliHome, { recursive: true })
+    writeFileSync(join(cliHome, 'dsh-config-sync.json'), JSON.stringify({ webdavUrl: dav.url, webdavDir: 'cf-cli', syncMode: 'webdav' }))
+    const cliRepo = join(stage, 'cliRepo')
+    put(cliRepo, 'prompt/AGENTS.md', 'cli shared prompt')
+    await uploadRepo(normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'cf-cli', syncMode: 'webdav' }), cliRepo)
+    put(cliRepo, 'settings/m.json.conflict-1234567890123', '{"leftover":1}\n')
+    writeFileSync(join(davRoot, 'cf-cli', 'prompt', 'old.conflict-1234567890999'), 'cloud old conflict')
+    process.env.DSH_SYNC_ALLOW_INSECURE = '1'
+    let cliCode = -1
+    try { cliCode = await runWebdavCli(['upload', '-DshHome', cliHome, '-RepoRoot', cliRepo]) } finally { delete process.env.DSH_SYNC_ALLOW_INSECURE }
+    check('runWebdavCli upload：归档本地 .conflict-* 到 backups 并清掉云端历史 .conflict-*',
+      cliCode === 0
+      && !existsSync(join(cliRepo, 'settings', 'm.json.conflict-1234567890123'))
+      && String(readFileSync(join(cliHome, 'backups', 'webdav-mirror-conflicts', 'settings', 'm.json.conflict-1234567890123'), 'utf8')) === '{"leftover":1}\n'
+      && !existsSync(join(davRoot, 'cf-cli', 'prompt', 'old.conflict-1234567890999'))
+      && !existsSync(join(davRoot, 'cf-cli', 'settings', 'm.json.conflict-1234567890123'))
+      && String(readFileSync(join(davRoot, 'cf-cli', 'prompt', 'AGENTS.md'), 'utf8')) === 'cli shared prompt',
+      `code=${cliCode}`)
   }
 } catch (e) {
   check('WebDAV 自检未抛异常', false, String((e && e.stack) || e))

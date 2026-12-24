@@ -939,6 +939,19 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
       $changed.Add("prompt\$f") | Out-Null
       Ok ("更新 prompt\" + $f + "（平台分区共存：已更新 Windows 专属段并保留其他平台段）")
     }
+    # 共享根就绪后把本地镜像残留的各平台旧 prompt\<lane>\AGENTS.md 清掉并入云端删除队列，避免下次 WebDAV upload 又传回云端
+    if (Test-Path -LiteralPath $dstPromptRepo) {
+      foreach ($ln in @('darwin', 'win32', 'linux')) {
+        $laneRepoPrompt = Join-Path $RepoRoot ("prompt\" + $ln + "\AGENTS.md")
+        if (Test-Path -LiteralPath $laneRepoPrompt) {
+          try {
+            Remove-Item -LiteralPath $laneRepoPrompt -Force -ErrorAction Stop
+            Add-SyncDeleteCloudPrefix ("prompt/" + $ln + "/AGENTS.md")
+            $changed.Add("prompt\" + $ln + "\AGENTS.md（旧平台分区已并入共享根并移除）") | Out-Null
+          } catch { }
+        }
+      }
+    }
   }
   elseif (Test-Path -LiteralPath $src) { CopyTrackedTokenized $src $dstPromptRepo "prompt\$f" $promptCapRoots }
   elseif (Test-Path -LiteralPath $dstPromptRepo) {

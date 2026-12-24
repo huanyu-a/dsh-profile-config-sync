@@ -1168,8 +1168,22 @@ function migrateLegacyLanes(repoRoot, dshHome, changed, skippedByScope, local, p
           ? isFile(join(repoRoot, 'profile', 'host-contract.json'))
           : isFile(join(profileDir, fromRepoPath(rel))))
       }
-      if (existsSync(join(repoRoot, 'prompt', 'AGENTS.md'))) {
-        cleanupLaneDir(`prompt/${lane}`, (rel) => isFile(join(dshHome, fromRepoPath(rel))))
+    }
+    // 共享根提示就绪（上方 capture 已把各平台旧分区提示并入空缺段）：把镜像里残留的各平台旧 prompt/<lane>/AGENTS.md
+    // 单文件清掉并入云端删除队列，避免留在本地镜像里下次 WebDAV upload 又传回云端。只删该文件，不动分区目录里其他文件。
+    const sharedPromptFile = join(repoRoot, 'prompt', 'AGENTS.md')
+    let sharedPromptReady = false
+    try { sharedPromptReady = isFile(sharedPromptFile) && readFileSync(sharedPromptFile, 'utf8').trim().length > 0 } catch { sharedPromptReady = false }
+    if (sharedPromptReady) {
+      for (const lane of ['darwin', 'win32', 'linux']) {
+        const relPromptLane = `prompt/${lane}/AGENTS.md`
+        const laneFileAbs = join(repoRoot, fromRepoPath(relPromptLane))
+        if (!isFile(laneFileAbs)) continue
+        cleanup(relPromptLane)
+        try {
+          const parentDir = dirname(laneFileAbs)
+          if (existsSync(parentDir) && readdirSync(parentDir).length === 0) rmSync(parentDir, { recursive: true, force: true })
+        } catch { /* 空目录清理失败可忽略 */ }
       }
     }
     for (const lane of ownLanes) {
@@ -2288,7 +2302,16 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     // 来自另一套系统的内容先按本机路径翻译再应用（Windows 侧 PowerShell 直接读共享根），两边互相拉取。
     const promptCandidates = ['prompt/AGENTS.md', ...(LEGACY_LANES.includes(PLATFORM_LANE) ? [`prompt/${PLATFORM_LANE}/AGENTS.md`] : [])]
     if (scopeItemEnabled(scope, 'prompt', 'AGENTS.md')) {
-      const pickedPrompt = pickNewestRepoFile(repoRoot, promptCandidates)
+      // 共享根非空时一律以共享根为准（与 apply.ps1 的 shared 模式一致）：WebDAV 下载按落盘顺序产生 mtime，
+      // 旧分区文件 mtime 可能比共享根「新」几秒却内容过时；不能用下载顺序 mtime 跨布局挑主本。
+      const sharedPromptAbs = join(repoRoot, fromRepoPath('prompt/AGENTS.md'))
+      let sharedPromptNonEmpty = false
+      if (isFile(sharedPromptAbs)) {
+        try { sharedPromptNonEmpty = readFileSync(sharedPromptAbs, 'utf8').trim().length > 0 } catch { sharedPromptNonEmpty = false }
+      }
+      const pickedPrompt = sharedPromptNonEmpty
+        ? { rel: 'prompt/AGENTS.md', abs: sharedPromptAbs, mtimeMs: 0 }
+        : pickNewestRepoFile(repoRoot, promptCandidates.filter((rel) => rel !== 'prompt/AGENTS.md'))
       if (!pickedPrompt) {
         // 共享根与本平台分区都没有提示时，若只有外平台旧分区提示：翻译后暂存到 prompt-from-cloud，
         // 只有本机提示为空时才直接落地；本机已有手写提示绝不静默覆盖（可在面板手动预览合并）。

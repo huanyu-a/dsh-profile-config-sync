@@ -26,7 +26,7 @@ export const EXTRA_DEFAULT_EXCLUDE = [
   '*.db', '*.db-*', '*.db3', '*.sqlite', '*.sqlite3', '*.sqlite-*', '*.db-shm', '*.db-wal',
   '*.node', '*.exe', '*.dll', '*.asar', '*.pak', '*.bin', '*.iso', '*.img',
   '*.zip', '*.7z', '*.rar', '*.tar', '*.gz', '*.tgz', '*.mp4', '*.mkv', '*.avi',
-  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp',
+  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp', '*.lock',
   '*.env', '.env*', 'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json', 'dsh-ssh-master.key',
   'api-key', '*.pem', '*.key', '*.p12', '*.pfx', '*.crt',
   '*cache*', '*token*', '*secret*', '*credential*', '*password*', '*vault*',
@@ -49,7 +49,7 @@ export const EXTRA_MANDATORY_SKIP_DIRS = ['browser-profiles']
 export const EXTRA_MANDATORY_EXCLUDES = [
   'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State',
   '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
-  '*-shm', '*-wal', '*-journal',
+  '*-shm', '*-wal', '*-journal', '*.lock', // 运行期 .lock 锁文件（进程独占、换机无意义），强制排除
 ]
 
 export function extraConfigPath(dshHome) { return join(dshHome, EXTRA_CONFIG_NAME) }

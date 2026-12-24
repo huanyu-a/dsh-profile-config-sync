@@ -98,7 +98,12 @@ function Reset-SyncNotices([string]$dshHome, [string]$mode) {
 # 由调用方跳过这一个文件并记进未同步清单 —— 一个锁住的文件不该让整次 push 崩掉。
 # 实测 issue #17：ReadAllBytes 抛 IOException，$ErrorActionPreference='Stop' 一路冒到顶。
 function Read-SyncFileBytesOrNull([string]$Path) {
-  try { return [IO.File]::ReadAllBytes($Path) } catch { return $null }
+  # 0 字节文件（如 .keep 占位文件）：PowerShell 函数 return 会把 byte[0] 管道展开成空序列，
+  # 调用方收到 $null 被误判成「被占用/无权限读」。必须用一元逗号 ,(...) 按单对象返回；
+  # 另外对原子写/杀软扫描造成的瞬时占用稍等 60ms 重试一次再判失败。
+  try { return ,([IO.File]::ReadAllBytes($Path)) } catch {
+    try { Start-Sleep -Milliseconds 60; return ,([IO.File]::ReadAllBytes($Path)) } catch { return $null }
+  }
 }
 
 function Add-SyncNotice {
@@ -618,7 +623,9 @@ $SyncExtraMandatoryExcludes = @(
   # 它们本来也不是配置而是运行期状态，任何情况下都不该进仓库 —— 所以放进强制名单，
   # 用户在面板里改 exclude（整份替换语义）也删不掉。
   '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
-  '*-shm', '*-wal', '*-journal'
+  '*-shm', '*-wal', '*-journal',
+  # 运行期 .lock 锁文件（如 .dws-runtime.lock）：进程独占且对别的机器无意义，强制排除
+  '*.lock'
 )
 
 # 浏览器剖面 / 凭据库：插件把 CDP 用的 Edge/Chrome 用户目录放在这里，本机实测
@@ -649,7 +656,7 @@ $SyncExtraDefaultExclude = @(
   '*.db', '*.db-*', '*.db3', '*.sqlite', '*.sqlite3', '*.sqlite-*', '*.db-shm', '*.db-wal',
   '*.node', '*.exe', '*.dll', '*.asar', '*.pak', '*.bin', '*.iso', '*.img',
   '*.zip', '*.7z', '*.rar', '*.tar', '*.gz', '*.tgz', '*.mp4', '*.mkv', '*.avi',
-  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp',
+  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp', '*.lock',
   '*.env', '.env*', 'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json', 'dsh-ssh-master.key',
   'api-key', '*.pem', '*.key', '*.p12', '*.pfx', '*.crt',
   '*cache*', '*token*', '*secret*', '*credential*', '*password*', '*vault*',

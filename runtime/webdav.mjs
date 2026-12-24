@@ -708,7 +708,10 @@ export async function uploadRepo(w, localRepo, { dryRun = false, onProgress = nu
   const remoteSet = new Set(remoteMeta.keys())
   const ensuredDirs = new Set()
 
-  const files = listLocalFiles(localRepo)
+  let hasSharedPrompt = false
+  try { hasSharedPrompt = readFileSync(join(localRepo, 'prompt', 'AGENTS.md'), 'utf8').trim().length > 0 } catch { hasSharedPrompt = false }
+  // 共享根提示非空时不再上传旧分区 prompt/<lane>/AGENTS.md（它是镜像遗留，重传会让另一台机器误拉）
+  const files = listLocalFiles(localRepo).filter((rel) => !(hasSharedPrompt && /^prompt\/(?:darwin|win32|linux)\/AGENTS.md$/.test(rel)))
   if (typeof onProgress === 'function') {
     try { onProgress({ phase: 'scan', done: 0, total: files.length, uploaded: 0, skipped: 0, errors: 0 }) } catch { }
   }
@@ -1097,6 +1100,10 @@ export async function runWebdavCli(argv) {
     // 原来只在最后统一打前 20 条 —— 一旦中途被停止/崩掉，用户拿到的日志完全无法定位。
     // 按「原因文本」去重后限量打印：同一个 401/429 刷几千遍没有意义，不同原因才值得看。
     const reasonState = { seen: new Set(), lines: 0 }
+    // PowerShell sync.ps1 的 WebDAV 上传也走这里：先把镜像里 .conflict-* 留底归档到 backups（不删除原文）再上传
+    const arch = archiveLocalConflictBackups(repoRoot, dshHome)
+    if (arch.moved.length) console.log(`本地镜像清理：已把 ${arch.moved.length} 个 .conflict-* 留底副本移到备份目录（不上传）`)
+    for (const e of arch.errors) console.error(`  [!] ${e}`)
     const r = await uploadRepo(w, repoRoot, {
       onProgress: (p) => {
         for (const line of uploadProgressLines(p, reasonState)) {
@@ -1113,6 +1120,9 @@ export async function runWebdavCli(argv) {
       const lockPurge = await purgeStaleLocksFromCloud(w)
       if (purge.deleted.length) console.log(`云端清理：删除 ${purge.deleted.length} 个历史文件（浏览器剖面）`)
       if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
+      const cfPurge = await purgeConflictBackupsFromCloud(w)
+      if (cfPurge.deleted.length) console.log(`云端清理：删除 ${cfPurge.deleted.length} 个历史 .conflict-* 留底副本（非配置内容）`)
+      for (const e of cfPurge.errors) console.error(`  [!] ${e}`)
     } catch (e) {
       console.error(`  [!] 云端清理没跑完（不影响上面的上传结果）：${(e && e.message) || e}`)
     }

@@ -4021,23 +4021,41 @@ if (!IS_WIN) {
   rmSync(pStage, { recursive: true, force: true })
 }
 
-// ── 迁移期：共享根与旧 prompt/<平台>/ 并存时取更新的一份（不能被旧的根目录盖掉本机新改的提示）──
+// ── 平台共存迁移：共享根非空时以共享根为准（不被下载顺序 mtime 更新的旧分区盖掉），旧分区只补空缺平台段 ──
 {
   const gStage = mkdtempSync(join(tmpdir(), 'cfg-sync-prompt-lane-'))
-  const gHome = join(gStage, 'home'), gRepo = join(gStage, 'repo'), gLane = process.platform
-  mkdirSync(join(gHome, 'profiles', 'desktop'), { recursive: true })
-  writeFileSync(join(gHome, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
-  writeFileSync(join(gHome, 'AGENTS.md'), '# 本机旧提示\n')
-  mkdirSync(join(gRepo, 'prompt', gLane), { recursive: true })
-  writeFileSync(join(gRepo, 'prompt', 'AGENTS.md'), '# 根目录旧提示\n')
-  writeFileSync(join(gRepo, 'prompt', gLane, 'AGENTS.md'), '# 平台分区新提示\n')
-  const old = new Date(Date.now() - 60000)
-  utimesSync(join(gRepo, 'prompt', 'AGENTS.md'), old, old)
-  const gEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
-  const gr = gEng.apply({ repoRoot: gRepo, dshHome: gHome, appRoot: '/Applications/DeepSeek Harness.app' })
-  check('迁移期：prompt 共享根与旧平台分区并存时取更新的一份并应用',
-    gr.ok === true && readFileSync(join(gHome, 'AGENTS.md'), 'utf8').includes('平台分区新提示'), readFileSync(join(gHome, 'AGENTS.md'), 'utf8'))
-  rmSync(gStage, { recursive: true, force: true })
+  try {
+    const gHome = join(gStage, 'home'), gRepo = join(gStage, 'repo'), gLane = process.platform
+    const otherLane = gLane === 'darwin' ? 'win32' : 'darwin'
+    mkdirSync(join(gHome, 'profiles', 'desktop'), { recursive: true })
+    writeFileSync(join(gHome, 'profiles', 'desktop', 'package.json'), '{"name":"dsh-profile-desktop"}')
+    writeFileSync(join(gHome, 'AGENTS.md'), '# 本机手写提示\n')
+    const pMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'prompt-merge.mjs')).href)
+    const rootShared = pMod.mergePromptForCapture({ repoText: '', localText: '# 共享根主本 darwin 标记\n', localPlatform: gLane, repoPlatform: gLane })
+    mkdirSync(join(gRepo, 'prompt', gLane), { recursive: true })
+    writeFileSync(join(gRepo, 'prompt', 'AGENTS.md'), rootShared)
+    writeFileSync(join(gRepo, 'prompt', gLane, 'AGENTS.md'), '# 旧分区过时提示\n')
+    mkdirSync(join(gRepo, 'prompt', otherLane), { recursive: true })
+    writeFileSync(join(gRepo, 'prompt', otherLane, 'AGENTS.md'), '旧分区另一平台补充内容\n')
+    const oldTs = new Date(Date.now() - 120000)
+    const newTs = new Date(Date.now() + 1000)
+    utimesSync(join(gRepo, 'prompt', 'AGENTS.md'), oldTs, oldTs)
+    utimesSync(join(gRepo, 'prompt', gLane, 'AGENTS.md'), newTs, newTs)
+    const gEng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+    const gr = gEng.apply({ repoRoot: gRepo, dshHome: gHome, appRoot: '/Applications/DeepSeek Harness.app' })
+    const outText = readFileSync(join(gHome, 'AGENTS.md'), 'utf8')
+    check('共享根非空时即使旧分区 mtime 更新也以共享根为主本（WebDAV 下载顺序回归）',
+      gr.ok === true && outText.includes('共享根主本 darwin 标记') && !outText.includes('旧分区过时提示'),
+      outText.slice(0, 400))
+    const out2 = pMod.mergePromptForApply({
+      repoText: rootShared, localText: '', localPlatform: gLane, repoPlatform: gLane,
+      legacyPrompts: { [gLane]: '# 旧分区过时提示\n', [otherLane]: '旧分区另一平台补充内容\n' },
+    })
+    check('legacyPrompts 只补共享根空缺平台段不覆盖已有非空段',
+      out2.includes('共享根主本 darwin 标记') && !out2.includes('旧分区过时提示') && out2.includes('旧分区另一平台补充内容'), out2.slice(0, 400))
+  } finally {
+    rmSync(gStage, { recursive: true, force: true })
+  }
 }
 
 // ── 审查回归夹具：token link、URL 误判、同 id 覆盖、版本漂移模型共享、迁移不删唯一副本 ──
@@ -4806,6 +4824,46 @@ if (!IS_WIN) {
     }
   } else {
     console.log('  [SKIP] pwsh 边界回归测试（未找到 pwsh）')
+  }
+}
+
+// ── plugin-data 0 字节文件不再误判 unreadable + 运行期 *.lock 强制排除（#33 后续实测反馈）──
+{
+  try {
+    const erMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs')).href)
+    const psText = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1'), 'utf8')
+    const manBlock = /\$SyncExtraMandatoryExcludes\s*=\s*@\(([\s\S]*?)\)/.exec(psText)
+    check('JS 与 PowerShell 强制排除名单均含 *.lock',
+      erMod.EXTRA_MANDATORY_EXCLUDES.includes('*.lock') && !!manBlock && manBlock[1].includes("'*.lock'"))
+  } catch (e) { check('*.lock 强制排除静态检查不抛异常', false, String((e && e.message) || e)) }
+
+  const pwshExe = process.platform !== 'win32'
+    ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+    : 'pwsh'
+  if (pwshExe && (process.platform === 'win32' || existsSync(pwshExe))) {
+    const zStage = mkdtempSync(join(tmpdir(), 'cfg-sync-zero-byte-'))
+    try {
+      const emptyFile = join(zStage, '.keep')
+      const nonEmptyFile = join(zStage, 'nonempty.txt')
+      const missingFile = join(zStage, 'missing.txt')
+      writeFileSync(emptyFile, '')
+      writeFileSync(nonEmptyFile, 'abc', 'utf8')
+      const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+      const cmd = [
+        `. '${commonPath}'`,
+        `$a = Read-SyncFileBytesOrNull '${emptyFile}'`,
+        `$b = Read-SyncFileBytesOrNull '${nonEmptyFile}'`,
+        `$c = Read-SyncFileBytesOrNull '${missingFile}'`,
+        `if ($null -ne $a -and $a.Length -eq 0 -and $null -ne $b -and [Text.Encoding]::UTF8.GetString($b) -eq 'abc' -and $null -eq $c) { 'PASS_ZERO_BYTES' } else { 'FAIL_ZERO_BYTES' }`,
+      ].join('\n')
+      const r = spawnSync(pwshExe, ['-NoProfile', '-Command', cmd], { encoding: 'utf8', timeout: 30000 })
+      check('真实 pwsh：Read-SyncFileBytesOrNull 对 0 字节 .keep 返回 byte[0] 而非 $null（不误判占用）',
+        r.status === 0 && String(r.stdout || '').includes('PASS_ZERO_BYTES'), String(r.stdout || '').slice(-300) + ' ' + String(r.stderr || '').slice(-300))
+    } finally {
+      rmSync(zStage, { recursive: true, force: true })
+    }
+  } else {
+    console.log('  [SKIP] 0 字节 Read-SyncFileBytesOrNull pwsh 实测（未找到 pwsh）')
   }
 }
 
