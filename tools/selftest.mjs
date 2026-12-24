@@ -3435,7 +3435,7 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       writeFileSync(join(r, 'prompt', 'AGENTS.md'), '# 云端全局提示\n')
       return r
     }
-    // ① Windows 来的仓库：profile 按本机规则移植合并应用，AGENTS.md 翻译后应用（原文件仍留档）
+    // ① Windows 来的仓库：profile 按本机规则移植合并应用，AGENTS.md 按平台分区共存（Win 段保留给 Win Agent）
     const winRepo = mkRepo('win', '{"dependencies":{"@local/x":"link:{{ROOT:userHome}}/AppData/Local/x"}}', 'patch: D:\\c\\x.yml\n')
     writeFileSync(join(winRepo, 'prompt', 'AGENTS.md'), '# 云端全局提示\nD:\\c\\x.yml\n')
     mkdirSync(join(winRepo, 'settings'), { recursive: true })
@@ -3448,11 +3448,12 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
       && readFileSync(join(winHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8').includes('mine')
       && existsSync(join(winHome, 'profile-from-cloud', 'package.json'))
       && r1.skippedByScope.some((x) => x.startsWith('profile:') && x.includes('另一套系统')))
-    check('跨平台移植：全局提示按本机路径翻译并应用（不再是只暂存）',
-      readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('云端全局提示')
-      && readFileSync(join(winHome, 'AGENTS.md'), 'utf8').includes('本文件由 dsh-profile-config-sync')
-      && existsSync(join(winHome, 'prompt-from-cloud', 'AGENTS.md'))
-      && r1.skippedByScope.some((x) => x.startsWith('prompt/AGENTS.md:') && x.includes('翻译并应用')))
+    const winLivePrompt = readFileSync(join(winHome, 'AGENTS.md'), 'utf8')
+    check('跨平台共享 AGENTS.md：Windows 规则保留在 win32 专属段、说明头指引 Agent 按平台读取，本机其他平台段不被顶掉',
+      winLivePrompt.includes('云端全局提示') && winLivePrompt.includes('<!-- dsh-sync:section=win32 -->')
+      && winLivePrompt.includes('请先判断当前操作系统')
+      && (IS_WIN || (winLivePrompt.includes('<!-- dsh-sync:section=darwin -->') && winLivePrompt.includes('# 本机全局提示')))
+      && r1.skippedByScope.some((x) => x.startsWith('prompt/AGENTS.md:') && x.includes('平台分区共存')), winLivePrompt.slice(0, 600))
     check('跨平台移植：覆盖本机 package.json 前先备份原文件',
       (() => {
         const bk = join(winHome, 'backups')
@@ -3974,10 +3975,10 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     && !xPatch.includes('mcp-filesystem') && !xPatch.includes('ui-skin-center')
     && xPatch.includes('memory-gate') && xPatch.includes('shared-model') && !xPatch.includes('old-model'),
     xPatch.slice(0, 1200))
-  check('跨平台共享：Windows AGENTS.md 按本机路径翻译并应用（不再是只暂存）',
-    xAgents.includes('Windows 全局提示') && xAgents.includes(join(xUser, 'projects', 'winproj'))
-    && xAgents.includes('本文件由 dsh-profile-config-sync')
-    && existsSync(join(xHome, 'prompt-from-cloud', 'AGENTS.md')), xAgents.slice(0, 400))
+  check('跨平台共享：Windows 与 macOS 专属提示段同时保留，Agent 按平台读取对应段（本机手写段不丢）',
+    xAgents.includes('# Windows 全局提示') && xAgents.includes('<!-- dsh-sync:section=win32 -->')
+    && xAgents.includes('Windows 专属规则（仅 Windows 遵循，macOS 忽略）')
+    && (IS_WIN || (xAgents.includes('<!-- dsh-sync:section=darwin -->') && xAgents.includes('# 本机全局提示'))), xAgents.slice(0, 600))
   check('跨平台共享：覆盖前备份本机 cordis.patch.yml 与 AGENTS.md',
     (() => {
       const bk = join(xHome, 'backups')
@@ -4500,6 +4501,176 @@ if (!IS_WIN) {
   }
 }
 
+// ── Issue #33 平台专属规则分区共存：Mac 与 Windows 规则同时存在，Agent 判断自身平台读取对应段 ──
+{
+  const pmod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'prompt-merge.mjs')).href)
+  const eng = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+  const localOs = process.platform === 'win32' ? 'win32' : 'darwin'
+  const otherOs = localOs === 'win32' ? 'darwin' : 'win32'
+
+  // 1) 纯函数：分区解析/序列化往返幂等、标题不叠加、无标记旧文本按归属平台归入、段外散落文本不丢
+  const seed = pmod.serializePromptSections({ common: 'COMMON_RULE\n', darwin: 'MAC_RULE_A\n第二行', win32: 'WIN_RULE_A\n' })
+  const once = pmod.parsePromptSections(seed, { fallbackPlatform: 'darwin' })
+  const twiceText = pmod.serializePromptSections(pmod.parsePromptSections('\uFEFF' + seed.replace(/\n/g, '\r\n')).sections)
+  check('prompt 平台分区：serialize/parse 幂等、CRLF+BOM 归一且标题与说明头不重复叠加',
+    once.structured === true && twiceText === seed
+    && (twiceText.match(/<!-- dsh-sync:prompt-platforms v1 -->/g) || []).length === 1
+    && (twiceText.match(/## macOS 专属规则/g) || []).length === 1, seed.slice(0, 400))
+
+  const strayParsed = pmod.parsePromptSections(seed.replace(/\n$/, '') + '\n\n段外补充规则\n', { fallbackPlatform: 'darwin' })
+  check('prompt 平台分区：段外散落文本归入 common 不丢失',
+    strayParsed.sections.common.includes('COMMON_RULE') && strayParsed.sections.common.includes('段外补充规则'), JSON.stringify(strayParsed))
+
+  const capPlain = pmod.mergePromptForCapture({ repoText: 'WIN_ONLY_CLOUD\n', localText: 'MAC_LOCAL_NEW\n', localPlatform: 'darwin', repoPlatform: 'win32' })
+  const capSecs = pmod.parsePromptSections(capPlain).sections
+  check('prompt 平台分区 capture：无标记本机文本只更新本平台段，保留仓库对方平台段（不互顶）',
+    capSecs.darwin === 'MAC_LOCAL_NEW' && capSecs.win32 === 'WIN_ONLY_CLOUD' && !capSecs.common, JSON.stringify(capSecs))
+
+  const capClear = pmod.mergePromptForCapture({
+    repoText: pmod.serializePromptSections({ common: 'C_OLD\n', darwin: 'M_OLD\n', win32: 'W_KEEP\n' }),
+    localText: pmod.serializePromptSections({ common: 'C_NEW\n', darwin: '', win32: 'W_SHOULD_NOT_CLOBBER\n' }),
+    localPlatform: 'darwin', repoPlatform: 'darwin',
+  })
+  const ccSecs = pmod.parsePromptSections(capClear).sections
+  check('prompt 平台分区 capture：已结构化本机可清空/更新本机平台段与通用段，但绝不改写对方平台段',
+    ccSecs.darwin === undefined && ccSecs.common === 'C_NEW' && ccSecs.win32 === 'W_KEEP', JSON.stringify(ccSecs))
+
+  const apSecs = pmod.parsePromptSections(pmod.mergePromptForApply({
+    repoText: pmod.serializePromptSections({ darwin: 'MAC_FROM_CLOUD\n' }),
+    localText: pmod.serializePromptSections({ darwin: 'MAC_LOCAL_OLD\n', win32: 'WIN_LOCAL_KEEP\n' }),
+    localPlatform: 'win32', repoPlatform: 'darwin',
+  })).sections
+  check('prompt 平台分区 apply：仓库非空段优先落地，仓库尚无的本机非空段保留不丢',
+    apSecs.darwin === 'MAC_FROM_CLOUD' && apSecs.win32 === 'WIN_LOCAL_KEEP', JSON.stringify(apSecs))
+
+  // 2) Node 引擎 capture/apply 往返：旧仓库对方平台文本按契约归段保留、落地含双端规则与 Agent 指引、重复抓取零乒乓 diff
+  const ppStage = mkdtempSync(join(tmpdir(), 'cfg-sync-pplat-'))
+  try {
+    const sRepo = join(ppStage, 'repo'), hA = join(ppStage, 'homeA'), hB = join(ppStage, 'homeB'), sApp = join(ppStage, 'app')
+    for (const h of [hA, hB]) {
+      mkdirSync(join(h, 'profiles', 'desktop'), { recursive: true })
+      writeFileSync(join(h, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(h, 'profiles', 'desktop', 'cordis.patch.yml'), '- id: auto-continue\n')
+      writeFileSync(join(h, 'config-sync-scope.json'), JSON.stringify({
+        version: 1,
+        groups: {
+          conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false },
+          'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false },
+          presets: { enabled: false }, skills: { enabled: false },
+        },
+      }))
+    }
+    mkdirSync(join(sRepo, 'profile'), { recursive: true })
+    mkdirSync(join(sRepo, 'prompt'), { recursive: true })
+    mkdirSync(join(sApp, 'resources', 'app'), { recursive: true })
+    writeFileSync(join(sApp, 'resources', 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.5' }))
+    writeFileSync(join(sRepo, 'profile', 'host-contract.json'), JSON.stringify({
+      appVersion: '0.3.0-rc.5', electronVersion: '44.11.5', platforms: [otherOs],
+      platformFamily: otherOs === 'win32' ? 'windows' : 'posix', os: otherOs,
+    }))
+    writeFileSync(join(sRepo, 'prompt', 'AGENTS.md'), 'OTHER_OS_SENTINEL_RULE\n')
+    const myHomeToken = process.env.HOME || homedir()
+    writeFileSync(join(hA, 'AGENTS.md'), `MY_OS_SENTINEL_RULE\nwork at ${myHomeToken}/sentinel-work\n`)
+
+    const cA = eng.capture({ repoRoot: sRepo, dshHome: hA, appRoot: sApp })
+    const repoP1 = readFileSync(join(sRepo, 'prompt', 'AGENTS.md'), 'utf8')
+    check('Node capture/apply 平台共存：本机推送只更新本平台段，仓库旧版对方平台段完整保留且本机路径已令牌化',
+      cA.errors.length === 0 && repoP1.includes('MY_OS_SENTINEL_RULE') && repoP1.includes('OTHER_OS_SENTINEL_RULE')
+      && repoP1.includes(`<!-- dsh-sync:section=${localOs} -->`) && repoP1.includes(`<!-- dsh-sync:section=${otherOs} -->`)
+      && repoP1.includes('{{ROOT:userHome}}/sentinel-work'), `errors=${JSON.stringify(cA.errors)} prompt=${repoP1}`)
+
+    const aB = eng.apply({ repoRoot: sRepo, dshHome: hB, appRoot: sApp })
+    const liveB1 = readFileSync(join(hB, 'AGENTS.md'), 'utf8')
+    check('Node capture/apply 平台共存：另一台机器拉取后本地同时含两端规则与平台读取指引（Agent 只读本机段）',
+      aB.errors.length === 0 && liveB1.includes('MY_OS_SENTINEL_RULE') && liveB1.includes('OTHER_OS_SENTINEL_RULE')
+      && liveB1.includes('请先判断当前操作系统') && liveB1.includes(`${myHomeToken}/sentinel-work`), `errors=${JSON.stringify(aB.errors)}`)
+
+    const cB = eng.capture({ repoRoot: sRepo, dshHome: hB, appRoot: sApp })
+    const repoP2 = readFileSync(join(sRepo, 'prompt', 'AGENTS.md'), 'utf8')
+    check('Node capture/apply 平台共存：apply 后再 capture 不产生来回乒乓 diff（仓库文本逐字节不变）',
+      repoP1 === repoP2 && !(cB.changed || []).includes('prompt/AGENTS.md'), JSON.stringify({ changed: cB.changed }))
+  } finally {
+    rmSync(ppStage, { recursive: true, force: true })
+  }
+
+  // 3) Node 与 PowerShell 纯函数逐字节一致 + 真实 pwsh capture.ps1 更新 win32 段保留 darwin 段
+  const ppPwshBin = process.platform !== 'win32'
+    ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+    : 'pwsh'
+  if (existsSync(ppPwshBin)) {
+    const psTmp = mkdtempSync(join(tmpdir(), 'cfg-sync-ps-parity-'))
+    try {
+      const psRepo = join(psTmp, 'repo'), psHome = join(psTmp, 'winhome'), psApp = join(psTmp, 'app')
+      mkdirSync(join(psRepo, 'profile'), { recursive: true }); mkdirSync(join(psRepo, 'prompt'), { recursive: true })
+      mkdirSync(join(psHome, 'profiles', 'desktop'), { recursive: true }); mkdirSync(join(psApp, 'resources', 'app'), { recursive: true })
+      writeFileSync(join(psApp, 'resources', 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.4' }))
+      writeFileSync(join(psRepo, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(psRepo, 'profile', 'cordis.patch.yml'), '- id: auto-continue\n')
+      writeFileSync(join(psRepo, 'profile', 'host-contract.json'), JSON.stringify({ appVersion: '0.3.0-rc.4', electronVersion: '44.11.5', platforms: ['darwin'], platformFamily: 'posix', os: 'darwin' }))
+      const macRepoSeed = pmod.mergePromptForCapture({ repoText: '', localText: 'MAC_FROM_NODE\n', localPlatform: 'darwin', repoPlatform: '' })
+      writeFileSync(join(psRepo, 'prompt', 'AGENTS.md'), macRepoSeed)
+      writeFileSync(join(psHome, 'AGENTS.md'), 'WIN_FROM_PS_CAPTURE\n')
+      writeFileSync(join(psHome, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(psHome, 'profiles', 'desktop', 'cordis.patch.yml'), '- id: auto-continue\n')
+      writeFileSync(join(psHome, 'config-sync-scope.json'), JSON.stringify({
+        version: 1,
+        groups: {
+          conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false },
+          'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false },
+          presets: { enabled: false }, skills: { enabled: false },
+        },
+      }))
+
+      const parityOut = join(psTmp, 'parity.json').replace(/\\/g, '/')
+      const psScript = [
+        `. '${join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/\\/g, '/')}'`,
+        `$cases = Get-Content -LiteralPath '${join(psTmp, 'cases.json').replace(/\\/g, '/')}' -Raw -Encoding UTF8 | ConvertFrom-Json`,
+        `$r = @()`,
+        `foreach ($c in $cases) {`,
+        `  $cap = Merge-PromptForCapture -repoText ([string]$c.repoText) -localText ([string]$c.localText) -localPlatform ([string]$c.localPlatform) -repoPlatform ([string]$c.repoPlatform)`,
+        `  $ap = Merge-PromptForApply -repoText $cap -localText ([string]$c.localText) -localPlatform ([string]$c.localPlatform) -repoPlatform ([string]$c.repoPlatform)`,
+        `  $r += @{ cap = $cap; ap = $ap }`,
+        `}`,
+        `[IO.File]::WriteAllText('${parityOut}', (ConvertTo-Json -InputObject @($r) -Depth 5), (New-Object Text.UTF8Encoding($false)))`,
+      ].join('\n')
+      const capCases = [
+        { repoText: macRepoSeed, localText: 'WIN_FROM_PS\npath D:\\w\\p\n', localPlatform: 'win32', repoPlatform: 'darwin' },
+        { repoText: 'PLAIN_WIN\n', localText: 'PLAIN_MAC\n', localPlatform: 'darwin', repoPlatform: 'win32' },
+      ]
+      writeFileSync(join(psTmp, 'cases.json'), JSON.stringify(capCases))
+      const pRun = spawnSync(ppPwshBin, ['-NoProfile', '-EncodedCommand', Buffer.from(psScript, 'utf16le').toString('base64')], { encoding: 'utf8', timeout: 60000 })
+      const psRes = existsSync(parityOut) ? JSON.parse(readFileSync(parityOut, 'utf8')) : []
+      const psArr = Array.isArray(psRes) ? psRes : (psRes ? [psRes] : [])
+      let parityOk = pRun.status === 0 && psArr.length === capCases.length
+      if (parityOk) {
+        capCases.forEach((c, idx) => {
+          const jsCap = pmod.mergePromptForCapture(c)
+          const jsAp = pmod.mergePromptForApply({ repoText: jsCap, localText: c.localText, localPlatform: c.localPlatform, repoPlatform: c.repoPlatform })
+          if (psArr[idx].cap !== jsCap || psArr[idx].ap !== jsAp) parityOk = false
+        })
+      }
+      check('平台分区纯函数：Node 与 PowerShell（真实 pwsh）capture/apply 合并输出逐字节一致',
+        parityOk, `status=${pRun.status} stderr=${String(pRun.stderr).slice(-300)}`)
+
+      // 真实 pwsh capture.ps1：向已有 darwin 段的仓库推 Windows 本机提示，win32 段更新、darwin 段原样保留
+      const capPs = spawnSync(ppPwshBin, [
+        '-NoProfile', '-File', join(TEST_RUNTIME_ROOT, 'runtime', 'capture.ps1'),
+        '-RepoRoot', psRepo, '-DshHome', psHome, '-AppRoot', psApp,
+        '-WorkspaceHome', join(psTmp, 'ws'), '-SkipWorkspace', '-NoResetNotices',
+      ], { env: { ...process.env, USERPROFILE: psTmp }, encoding: 'utf8', timeout: 60000 })
+      const afterPsCap = readFileSync(join(psRepo, 'prompt', 'AGENTS.md'), 'utf8')
+      check('真实 pwsh capture.ps1：Windows 推送只更新 win32 专属段，保留仓库已有 macOS 专属段不被覆盖',
+        capPs.status === 0 && afterPsCap.includes('MAC_FROM_NODE') && afterPsCap.includes('WIN_FROM_PS_CAPTURE')
+        && afterPsCap.includes('<!-- dsh-sync:section=darwin -->') && afterPsCap.includes('<!-- dsh-sync:section=win32 -->'),
+        `status=${capPs.status} stderr=${String(capPs.stderr).slice(-300)} out=${String(capPs.stdout).slice(-500)}`)
+    } finally {
+      rmSync(psTmp, { recursive: true, force: true })
+    }
+  } else {
+    console.log('  [SKIP] pwsh 分区合并跨语言一致性与 capture.ps1 实测（未找到 pwsh）')
+  }
+}
+
 // ── PowerShell / 引擎静态一致性 + pwsh 实测脚本块（#33/#34 阶段一、PR #31 Manual、POSIX 路径翻译）──
 {
   const rtRoot = join(TEST_RUNTIME_ROOT, 'runtime')
@@ -4587,30 +4758,35 @@ Write-Output ("HITS=" + $script:transHits)`
       const bkAgents37 = bkDir37 ? readFileSync(join(foreignCase.homeDir, 'backups', bkDir37, 'AGENTS.md'), 'utf8') : ''
       const rf2 = runPsApply(foreignCase.repoDir, foreignCase.homeDir, foreignCase.appDir)
       const live37Again = readFileSync(join(foreignCase.homeDir, 'AGENTS.md'), 'utf8')
-      check('真实 pwsh apply.ps1（#37/#33 复检）：跨平台共享根提示翻译 /Users 路径、加移植说明、留档 prompt-from-cloud 且原手写提示已备份、重复执行幂等',
+      void homeFwd37; void stagePath37
+      check('真实 pwsh apply.ps1（#33 平台规则共存）：Mac 与 Windows 专属段同时保留在本机、Agent 平台指引在头部、覆盖前已备份且幂等',
         rf1.status === 0 && rf2.status === 0
-        && live37.includes('# MAC_SHARED_PROMPT') && live37.includes(`${homeFwd37}/work`) && !live37.includes('/Users/someone/work')
-        && live37.includes('本文件由 dsh-profile-config-sync 从另一套系统的仓库移植')
-        && existsSync(stagePath37) && readFileSync(stagePath37, 'utf8') === live37
+        && live37.includes('# MAC_SHARED_PROMPT') && live37.includes('/Users/someone/work')
+        && live37.includes('<!-- dsh-sync:section=darwin -->') && live37.includes('<!-- dsh-sync:section=win32 -->')
+        && live37.includes('## Windows 专属规则（仅 Windows 遵循，macOS 忽略）') && live37.includes('WINDOWS_ONLY_RULE')
         && bkAgents37.includes('WINDOWS_ONLY_RULE')
         && live37 === live37Again,
-        `rf1=${rf1.status} rf2=${rf2.status} stderr=${String(rf1.stderr).slice(-300)} live=${live37.slice(0, 300)}`)
+        `rf1=${rf1.status} rf2=${rf2.status} stderr=${String(rf1.stderr).slice(-300)} live=${live37.slice(0, 400)}`)
 
       const sameCase = mkPsCase('sameos', { appVersion: '0.3.0-rc.4', electronVersion: '44.11.5', platforms: ['win32'], platformFamily: 'windows', os: 'win32', arch: 'x64' }, '# WIN_SHARED\nplain shared prompt\n')
       const rs1 = runPsApply(sameCase.repoDir, sameCase.homeDir, sameCase.appDir)
       const liveSame37 = readFileSync(join(sameCase.homeDir, 'AGENTS.md'), 'utf8')
-      check('真实 pwsh apply.ps1：同平台共享根提示仍按原样展开应用，不添加跨平台移植说明头',
-        rs1.status === 0 && liveSame37 === '# WIN_SHARED\nplain shared prompt\n' && !existsSync(join(sameCase.homeDir, 'prompt-from-cloud', 'AGENTS.md')),
-        `rs1=${rs1.status} stderr=${String(rs1.stderr).slice(-300)} live=${liveSame37.slice(0, 200)}`)
+      check('真实 pwsh apply.ps1：同平台共享根提示写入 win32 专属段，不混入空的外平台段',
+        rs1.status === 0 && liveSame37.includes('<!-- dsh-sync:section=win32 -->') && liveSame37.includes('# WIN_SHARED\nplain shared prompt')
+        && !liveSame37.includes('section=darwin'),
+        `rs1=${rs1.status} stderr=${String(rs1.stderr).slice(-300)} live=${liveSame37.slice(0, 300)}`)
     } finally {
       rmSync(ps37Root, { recursive: true, force: true })
     }
   } else {
     console.log('  [SKIP] 真实 pwsh 路径翻译与共享根 apply 测试（未找到 tmp 下的 pwsh）')
   }
-  check('PowerShell apply 对跨平台共享根 AGENTS.md 走 /Users 映射与移植留档分支（静态护栏）',
-    psApply.includes("elseif ($promptMode -eq 'shared' -and $foreignPlatform -and $f -eq 'AGENTS.md')")
-    && psApply.includes('从另一套系统的仓库移植：路径已按本机实际情况改写'))
+  const psCommonSrc = readFileSync(join(rtRoot, 'dsh-sync-common.ps1'), 'utf8')
+  const psCapSrc = readFileSync(join(rtRoot, 'capture.ps1'), 'utf8')
+  check('PowerShell capture/apply 与 Node 同源接入平台分区合并（静态护栏）',
+    psApply.includes('Merge-PromptForApply') && psCapSrc.includes('Merge-PromptForCapture')
+    && psCommonSrc.includes('function Merge-PromptForCapture') && psCommonSrc.includes('function Merge-PromptForApply')
+    && mjsSync.includes('mergePromptForCapture') && mjsSync.includes('mergePromptForApply'))
 }
 
 // ── pr31-audit 复核 R1–R9 回归：防泄露、空树 lease、unborn HEAD 探测与缓存、骨架 exclude、watcher 安全、根展开 ──

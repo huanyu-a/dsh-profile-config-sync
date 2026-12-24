@@ -89,11 +89,11 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 - 跨平台（Node 侧判定：契约平台家族与本机不一致，或非 Windows 机器在共享 `package.json` / `cordis.patch.yml` 里看到 Windows 盘符 / `AppData` 路径）：按本机移植合并**应用**，不再只暂存——即使契约缺失或版本不同，只要判定为外来配置也走这一支。
   - `package.json` 本机优先合并并补上新增依赖；新增依赖由客户端自带 `pnpm install` 安装，失败回滚 `package.json` 并记错误；本机不存在的 `link:` / `file:` 依赖丢弃并在 `skippedByScope` 说明；
   - `cordis.patch.yml` 逐条翻译：路径在本机找不到、或本机没装对应插件（非 `@deepseek-ai/*` 且不在依赖里）的条目保留本机同 id 版本或跳过，记入 `skippedByScope`；模型段取共享 `profile/models.yml`（翻译后整段应用）；
-  - `AGENTS.md` 按本机路径翻译后应用，覆盖前备份，翻译后的版本留档 `prompt-from-cloud/AGENTS.md`；含 Windows 路径特征、或共享根提示来自另一套系统时翻译（本机不存在的 POSIX 绝对路径也记 miss），否则原样应用；
+  - `AGENTS.md` 按「平台分区共存」落地：共享 `prompt/AGENTS.md` 内以 `<!-- dsh-sync:section=common|darwin|win32 -->` 分区段同时保存通用、macOS、Windows 规则，头部说明指引 Agent 先判平台只读对应段；capture 只更新本机平台段、保留仓库其他平台段，apply 展开占位符后合并落地并保留仓库尚未包含的本机非空段（覆盖前备份，含未确认 `{{ROOT:*}}` 则跳过保护本机）；
   - 原始启动文件留档 `profile-from-cloud/raw/`，`pnpm-workspace.yaml` / `cordis.yml` 的翻译版留 `profile-from-cloud/`；工作区登记表翻译后按 id 合并（`dsh-workspaces.json` 那份不整份覆盖）。
 - PowerShell（Windows）侧读写共享根并展开占位符，`cordis.patch.yml` 不做逐条移植合并（跨平台 patch 移植合并做在 Node 引擎侧；跨平台共享根 `AGENTS.md` 见下条说明）。
   - **#34 安全恢复（PowerShell 与 Node 一致的保护边界）**：不再因缺根目录 `profile\package.json` 直接退出；按「共享根 → 本平台旧分区 → 外平台旧分区」解析唯一来源目录 `$ProfileSourceDir`（契约也从同目录读，绝不拼接）。缺 `package.json`、仅有外平台 `profile/darwin`/`profile/linux`、契约损坏或宿主版本不符时保留本机启动配置、暂存到 `profile-from-cloud/raw/`，继续按 scope 恢复提示词 / Skills / 预设等；保留启动配置时不跑 `pnpm install` / 链接清理、不触发 bundle 硬失败；共享 `models.yml` 仍更新模型段（空或残留占位符则保留本机）。两端都写 `apply-last-result.json`（`status: full|partial`）。
-  - **外平台分区提示**：仅当共享根与本平台分区都没有提示时才考虑外平台 `prompt/<os>/AGENTS.md`：翻译后暂存到 `prompt-from-cloud/AGENTS.md`，本机已有手写提示不覆盖（明确报未合并，可在面板合并预览）。共享根 `prompt/AGENTS.md` 按共享规则应用（契约显示来自另一套系统时，PowerShell 侧也会把 `/Users/<name>` 映射到本机 `$HOME`、加移植来源说明头、留档 `prompt-from-cloud/AGENTS.md` 并在备份后应用，与 Node 侧及 README「翻译后应用并留档」对齐）。
+  - **外平台分区提示与平台段共存**：仅当共享根与本平台分区都没有提示时才考虑外平台 `prompt/<os>/AGENTS.md`：翻译后暂存到 `prompt-from-cloud/AGENTS.md`，本机已有手写提示不覆盖（明确报未合并，可在面板合并预览）。共享根或本平台 lane 的 `AGENTS.md` 与 Node 侧走同一套平台分区合并语义（`dsh-sync-common.ps1` 的 `Merge-PromptForCapture` / `Merge-PromptForApply`，纯函数与 `runtime/prompt-merge.mjs` 逐字节对齐）：本机手写平台段不会因拉取外平台段而被顶掉，双端规则同时保留供 Agent 按平台选用。
 
 ### AGENTS.md 显式合并与冲突保护（issue #35，未发布）
 

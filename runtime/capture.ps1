@@ -860,6 +860,18 @@ foreach ($f in @('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'cordis.yml')) {
   }
 }
 
+# 先记录写入契约前的旧仓库契约平台：旧格式无分区标记的仓库提示按原产出系统归段，避免被刚写入的本机契约误导。
+$PriorRepoContractOs = ''
+$PriorRepoContractFamily = ''
+$PriorContractFile = Join-Path $RepoRoot 'profile\host-contract.json'
+if (Test-Path -LiteralPath $PriorContractFile) {
+  try {
+    $pc = Get-Content -LiteralPath $PriorContractFile -Raw -Encoding utf8 | ConvertFrom-Json
+    $PriorRepoContractOs = [string]$pc.os
+    $PriorRepoContractFamily = [string]$pc.platformFamily
+  } catch { }
+}
+
 # 1.5) 宿主版本契约：记录「这次写进仓库的启动配置由哪个宿主版本产出」。
 # 只写 appVersion + electronVersion，不写机器名/日期（那两样会让每次 capture 都产生假 diff）。
 # 必须原样写实际版本（包括降级/预发布）：如果沿用仓库里更高的版本，另一台机器会拿旧配置
@@ -898,12 +910,31 @@ if (-not (Test-Path -LiteralPath (Join-Path $ProfileDir 'package.json'))) {
 
 # 2) 全局提示
 if (Test-SyncGroupEnabled $Scope 'prompt') {
+$promptCapRoots = Get-SyncRoots $DshHome $AppRoot $WorkspaceHome
 foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
   if (-not (Test-SyncItemEnabled $Scope 'prompt' $f)) { Skip-SyncItem $Scope $RepoRoot 'prompt' $f ("prompt\" + $f); continue }
   $src = Join-Path $DshHome $f
+  $dstPromptRepo = Join-Path $RepoRoot "prompt\$f"
   # 提示文件里常写绝对路径（工作区在哪个盘）：入库前换成占位符，落地时按本机根展开
-  if (Test-Path -LiteralPath $src) { CopyTrackedTokenized $src (Join-Path $RepoRoot "prompt\$f") "prompt\$f" (Get-SyncRoots $DshHome $AppRoot $WorkspaceHome) }
-  elseif (Test-Path -LiteralPath (Join-Path $RepoRoot "prompt\$f")) {
+  if ($f -eq 'AGENTS.md' -and (Test-Path -LiteralPath $src)) {
+    # 平台分区共存：只更新本机 win32 平台段（通用段在本机已结构化时同步），保留仓库里 macOS 等专属段不互相顶掉。
+    $mineP = Get-TrackedText $src
+    $localToken = ConvertTo-TokenText $mineP.Text $promptCapRoots
+    $repoExisting = if (Test-Path -LiteralPath $dstPromptRepo) { Get-RepoText $dstPromptRepo } else { '' }
+    $repoPlat = Get-PromptSourcePlatform $repoExisting $PriorRepoContractOs $PriorRepoContractFamily 'win32'
+    $mergedToken = Merge-PromptForCapture -repoText $repoExisting -localText $localToken -localPlatform 'win32' -repoPlatform $repoPlat
+    if ((Test-Path -LiteralPath $dstPromptRepo) -and ((Get-RepoText $dstPromptRepo) -ceq $mergedToken)) {
+      Say ("  =  prompt\" + $f + "（无变化）")
+    } else {
+      $dirP = Split-Path -Parent $dstPromptRepo
+      if (-not (Test-Path -LiteralPath $dirP)) { New-Item -ItemType Directory -Path $dirP -Force | Out-Null }
+      [IO.File]::WriteAllText($dstPromptRepo, $mergedToken, (New-Object Text.UTF8Encoding($false, $false)))
+      $changed.Add("prompt\$f") | Out-Null
+      Ok ("更新 prompt\" + $f + "（平台分区共存：已更新 Windows 专属段并保留其他平台段）")
+    }
+  }
+  elseif (Test-Path -LiteralPath $src) { CopyTrackedTokenized $src $dstPromptRepo "prompt\$f" $promptCapRoots }
+  elseif (Test-Path -LiteralPath $dstPromptRepo) {
     Warn "本机缺少 prompt\$f，仓库里保留的是上一次的副本"
   }
 }

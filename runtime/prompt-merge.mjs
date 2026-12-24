@@ -306,3 +306,156 @@ export function writePromptAtomicSync(file, text) {
     throw new Error(`原子写入后内容校验失败：${file}`)
   }
 }
+
+// ── 平台分区共存（issue #33）：Mac 与 Windows 专属规则同时存在，Agent 自判平台读取对应段 ──
+// 仓库与本机 AGENTS.md 都可保存为「通用 / macOS / Windows（/ Linux）」分区结构：
+// - capture（本机 → 仓库）：只更新本机平台段（以及已结构化本机文件的通用段），保留仓库其他平台段。
+// - apply（仓库 → 本机）：落地仓库各段，同时保留仓库尚未包含的本机已有非空段；本机旧文件由调用方先备份。
+// 段落值只存用户正文；说明头与段落标题在序列化时生成、解析时剥离，保证往返幂等、重复同步不叠标题。
+
+export const PROMPT_PLATFORM_KEYS = Object.freeze(['common', 'darwin', 'win32', 'linux'])
+export const PROMPT_PLATFORM_DOC_MARKER = '<!-- dsh-sync:prompt-platforms v1 -->'
+export const PROMPT_SECTION_END = '<!-- /dsh-sync:section -->'
+
+export function promptPreambleLines() {
+  return [
+    PROMPT_PLATFORM_DOC_MARKER,
+    '> **平台规则说明（供 Agent 阅读）**：本文件同时包含 macOS 与 Windows 专属规则。请先判断当前操作系统，只遵循对应平台的规则：',
+    '> - 你是 **macOS / Darwin**：遵循「通用规则」（如有）与「macOS 专属规则」，忽略「Windows 专属规则」。',
+    '> - 你是 **Windows**：遵循「通用规则」（如有）与「Windows 专属规则」，忽略「macOS 专属规则」。',
+    '> 不要执行另一平台的命令、Shell 或路径规则。',
+  ]
+}
+
+export function promptSectionHeading(key) {
+  switch (key) {
+    case 'common': return '## 通用规则（所有平台均遵循）'
+    case 'darwin': return '## macOS 专属规则（仅 macOS 遵循，Windows 忽略）'
+    case 'win32': return '## Windows 专属规则（仅 Windows 遵循，macOS 忽略）'
+    case 'linux': return '## Linux 专属规则（仅 Linux 遵循）'
+    default: return ''
+  }
+}
+
+export function normalizePromptPlatform(os) {
+  const s = String(os || '').trim().toLowerCase()
+  if (s === 'win32' || s === 'windows') return 'win32'
+  if (s === 'darwin' || s === 'macos' || s === 'osx' || s === 'mac') return 'darwin'
+  if (s === 'linux') return 'linux'
+  return ''
+}
+
+/** 无契约平台字段时的保守兜底：看文本路径特征判断这份未标记提示来自哪套系统，再退到本机平台。 */
+export function inferPromptSourcePlatform(text, contractOs = '', contractFamily = '', localPlatform = '') {
+  const fromOs = normalizePromptPlatform(contractOs)
+  if (fromOs) return fromOs
+  const fam = String(contractFamily || '').toLowerCase()
+  const t = String(text || '')
+  if (/(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|%[A-Za-z0-9_]+%[\\/]|\\\\[^\s\\]+\\/i.test(t)) return 'win32'
+  if (/\/Users\/[^/\s]+/.test(t)) return 'darwin'
+  if (fam === 'windows') return 'win32'
+  if (fam === 'posix') return 'darwin'
+  return normalizePromptPlatform(localPlatform)
+}
+
+function trimBlankLines(arr) {
+  const out = [...arr]
+  while (out.length && !out[0].trim()) out.shift()
+  while (out.length && !out[out.length - 1].trim()) out.pop()
+  return out
+}
+
+/**
+ * 解析提示文本为平台分区。
+ * 未带分区标记的普通文本（旧格式/手写整篇）归入 fallbackPlatform 对应的平台段；返回 structured=false。
+ */
+export function parsePromptSections(text, { fallbackPlatform = '' } = {}) {
+  let s = String(text ?? '')
+  if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1)
+  const lines = s.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+  const preLines = promptPreambleLines()
+  const outside = []
+  const sections = { common: '', darwin: '', win32: '', linux: '' }
+  let found = false
+  let broken = false
+
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^<!-- dsh-sync:section=(common|darwin|win32|linux) -->$/.exec(lines[i])
+    if (!m) { outside.push(lines[i]); continue }
+    const key = m[1]
+    const inner = []
+    let j = i + 1
+    while (j < lines.length && lines[j] !== PROMPT_SECTION_END) { inner.push(lines[j]); j += 1 }
+    if (j >= lines.length) { broken = true; break }
+    let bodyLines = trimBlankLines(inner)
+    if (bodyLines.length && bodyLines[0].trim() === promptSectionHeading(key)) {
+      bodyLines = trimBlankLines(bodyLines.slice(1))
+    }
+    const body = bodyLines.join('\n')
+    if (body.trim()) {
+      sections[key] = sections[key] ? `${sections[key]}\n\n${body}` : body
+    }
+    found = true
+    i = j
+  }
+
+  if (broken) found = false
+  const fbKey = normalizePromptPlatform(fallbackPlatform) || 'common'
+  if (!found) {
+    const plain = trimBlankLines(lines).join('\n')
+    return { structured: false, sections: plain.trim() ? { [fbKey]: plain } : {} }
+  }
+
+  const stray = trimBlankLines(outside.filter((l) => !preLines.includes(l))).join('\n')
+  if (stray.trim()) {
+    sections.common = sections.common ? `${sections.common}\n\n${stray}` : stray
+  }
+  const cleaned = {}
+  for (const k of PROMPT_PLATFORM_KEYS) {
+    if (sections[k] && sections[k].trim()) cleaned[k] = trimBlankLines(sections[k].split('\n')).join('\n')
+  }
+  return { structured: true, sections: cleaned }
+}
+
+/** 把分区对象序列化成规范文本（固定说明头、固定段落顺序、LF、末尾单换行）。 */
+export function serializePromptSections(sections) {
+  const src = sections || {}
+  const blocks = []
+  for (const k of PROMPT_PLATFORM_KEYS) {
+    const raw = String(src[k] || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const bodyLines = trimBlankLines(raw.split('\n'))
+    if (!bodyLines.length || !bodyLines.join('').trim()) continue
+    const blockLines = [
+      `<!-- dsh-sync:section=${k} -->`,
+      promptSectionHeading(k),
+      '',
+      ...bodyLines,
+      PROMPT_SECTION_END,
+    ]
+    blocks.push(blockLines.join('\n'))
+  }
+  if (!blocks.length) return ''
+  return `${promptPreambleLines().join('\n')}\n\n${blocks.join('\n\n')}\n`
+}
+
+/** capture 用（token 形态文本进出）：只更新本机平台段；本机已结构化时也更新通用段，保留对方平台段。 */
+export function mergePromptForCapture({ repoText = '', localText = '', localPlatform = '', repoPlatform = '' } = {}) {
+  const rp = parsePromptSections(repoText, { fallbackPlatform: repoPlatform })
+  const lp = parsePromptSections(localText, { fallbackPlatform: localPlatform })
+  const out = { ...rp.sections }
+  const localKey = normalizePromptPlatform(localPlatform) || 'common'
+  out[localKey] = lp.sections[localKey] || ''
+  if (lp.structured) out.common = lp.sections.common || ''
+  return serializePromptSections(out)
+}
+
+/** apply 用（本机已展开占位符的文本进出）：仓库非空段优先，本机非空但仓库为空的段保留不丢。 */
+export function mergePromptForApply({ repoText = '', localText = '', localPlatform = '', repoPlatform = '' } = {}) {
+  const rp = parsePromptSections(repoText, { fallbackPlatform: repoPlatform })
+  const lp = parsePromptSections(localText, { fallbackPlatform: localPlatform })
+  const out = {}
+  for (const k of PROMPT_PLATFORM_KEYS) {
+    out[k] = (rp.sections[k] || '') || (lp.sections[k] || '')
+  }
+  return serializePromptSections(out)
+}

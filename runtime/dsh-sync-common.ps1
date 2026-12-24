@@ -1739,3 +1739,180 @@ function Get-SharedPatchText($SharedEntries) {
   if ($texts.Count -eq 0) { return '' }
   return (($texts -join "`n`n") + "`n")
 }
+# ---------- 平台分区提示（#33：Mac 与 Windows 专属规则共存，Agent 自判平台读取对应段） ----------
+# 与 runtime/prompt-merge.mjs 的 parsePromptSections / serializePromptSections 保持字节级一致：
+# 段落值只存用户正文；说明头与段落标题在序列化时生成、解析时剥离，保证往返幂等。
+# 返回列表统一包在 @{ Items = ... } 里，防止 PowerShell 管道把 0/1 元素的数组展开成 $null 或单个字符串。
+
+function Get-PromptPreambleLines {
+  return @{ Items = [string[]]@(
+    '<!-- dsh-sync:prompt-platforms v1 -->',
+    '> **平台规则说明（供 Agent 阅读）**：本文件同时包含 macOS 与 Windows 专属规则。请先判断当前操作系统，只遵循对应平台的规则：',
+    '> - 你是 **macOS / Darwin**：遵循「通用规则」（如有）与「macOS 专属规则」，忽略「Windows 专属规则」。',
+    '> - 你是 **Windows**：遵循「通用规则」（如有）与「Windows 专属规则」，忽略「macOS 专属规则」。',
+    '> 不要执行另一平台的命令、Shell 或路径规则。'
+  ) }
+}
+
+function Get-PromptSectionHeading([string]$key) {
+  switch ($key) {
+    'common' { return '## 通用规则（所有平台均遵循）' }
+    'darwin' { return '## macOS 专属规则（仅 macOS 遵循，Windows 忽略）' }
+    'win32' { return '## Windows 专属规则（仅 Windows 遵循，macOS 忽略）' }
+    'linux' { return '## Linux 专属规则（仅 Linux 遵循）' }
+    default { return '' }
+  }
+}
+
+function Get-PromptPlatformKey([string]$os) {
+  $v = ([string]$os).Trim().ToLower()
+  if ($v -in @('win32', 'windows')) { return 'win32' }
+  if ($v -in @('darwin', 'macos', 'osx', 'mac')) { return 'darwin' }
+  if ($v -eq 'linux') { return 'linux' }
+  return ''
+}
+
+function Get-PromptSourcePlatform([string]$text, [string]$contractOs = '', [string]$contractFamily = '', [string]$localPlatform = '') {
+  $fromOs = Get-PromptPlatformKey $contractOs
+  if ($fromOs) { return $fromOs }
+  $fam = ([string]$contractFamily).Trim().ToLower()
+  $t = [string]$text
+  if ($t -match '(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|%[A-Za-z0-9_]+%[\\/]') { return 'win32' }
+  if ($t -match '/Users/[^/\s]+') { return 'darwin' }
+  if ($fam -eq 'windows') { return 'win32' }
+  if ($fam -eq 'posix') { return 'darwin' }
+  return (Get-PromptPlatformKey $localPlatform)
+}
+
+function Get-PromptTrimmedLines($arr) {
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($x in @($arr)) { $list.Add([string]$x) }
+  $start = 0
+  $end = $list.Count - 1
+  while ($start -le $end -and [string]::IsNullOrWhiteSpace($list[$start])) { $start++ }
+  while ($end -ge $start -and [string]::IsNullOrWhiteSpace($list[$end])) { $end-- }
+  $out = New-Object System.Collections.Generic.List[string]
+  for ($i = $start; $i -le $end; $i++) { $out.Add($list[$i]) }
+  return @{ Items = $out }
+}
+
+function ConvertFrom-PromptSections([string]$text, [string]$fallbackPlatform = '') {
+  $s = [string]$text
+  if ($s.Length -gt 0 -and $s[0] -eq [char]0xFEFF) { $s = $s.Substring(1) }
+  $s = $s -replace "`r`n", "`n" -replace "`r", "`n"
+  $lines = $s.Split([char]10)
+  $preLines = (Get-PromptPreambleLines).Items
+  $outside = New-Object System.Collections.Generic.List[string]
+  $sections = [ordered]@{ common = ''; darwin = ''; win32 = ''; linux = '' }
+  $found = $false
+  $broken = $false
+
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match '^<!-- dsh-sync:section=(common|darwin|win32|linux) -->$') {
+      $key = $Matches[1]
+      $inner = New-Object System.Collections.Generic.List[string]
+      $j = $i + 1
+      while ($j -lt $lines.Count -and $lines[$j] -ne '<!-- /dsh-sync:section -->') {
+        $inner.Add($lines[$j])
+        $j++
+      }
+      if ($j -ge $lines.Count) { $broken = $true; break }
+      $bodyLines = (Get-PromptTrimmedLines $inner).Items
+      if ($bodyLines.Count -gt 0 -and $bodyLines[0].Trim() -eq (Get-PromptSectionHeading $key)) {
+        $rest = New-Object System.Collections.Generic.List[string]
+        for ($k = 1; $k -lt $bodyLines.Count; $k++) { $rest.Add($bodyLines[$k]) }
+        $bodyLines = (Get-PromptTrimmedLines $rest).Items
+      }
+      $body = ([string[]]$bodyLines.ToArray() -join "`n")
+      if ($body.Trim()) {
+        if ($sections[$key]) { $sections[$key] = $sections[$key] + "`n`n" + $body } else { $sections[$key] = $body }
+      }
+      $found = $true
+      $i = $j
+    } else {
+      $outside.Add($lines[$i])
+    }
+  }
+
+  $fbKey = Get-PromptPlatformKey $fallbackPlatform
+  if (-not $fbKey) { $fbKey = 'common' }
+  if (-not $found -or $broken) {
+    $plainLines = (Get-PromptTrimmedLines $lines).Items
+    $plain = ([string[]]$plainLines.ToArray() -join "`n")
+    $plainSections = @{}
+    if ($plain.Trim()) { $plainSections[$fbKey] = $plain }
+    return @{ Structured = $false; Sections = $plainSections }
+  }
+
+  $outsideFiltered = New-Object System.Collections.Generic.List[string]
+  foreach ($line in $outside) {
+    if ($preLines -notcontains $line) { $outsideFiltered.Add($line) }
+  }
+  $strayLines = (Get-PromptTrimmedLines $outsideFiltered).Items
+  $stray = ([string[]]$strayLines.ToArray() -join "`n")
+  if ($stray.Trim()) {
+    if ($sections['common']) { $sections['common'] = $sections['common'] + "`n`n" + $stray } else { $sections['common'] = $stray }
+  }
+  $cleaned = [ordered]@{}
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    if ($sections[$k] -and $sections[$k].Trim()) {
+      $cl = (Get-PromptTrimmedLines ($sections[$k] -split "`n")).Items
+      $cleaned[$k] = ([string[]]$cl.ToArray() -join "`n")
+    }
+  }
+  return @{ Structured = $true; Sections = $cleaned }
+}
+
+function ConvertTo-PromptSectionsText($sections) {
+  $blocks = New-Object System.Collections.Generic.List[string]
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $raw = ''
+    if ($null -ne $sections -and $null -ne $sections[$k]) { $raw = [string]$sections[$k] }
+    $raw = $raw -replace "`r`n", "`n" -replace "`r", "`n"
+    $bodyLines = (Get-PromptTrimmedLines ($raw.Split([char]10))).Items
+    if ($bodyLines.Count -eq 0) { continue }
+    $joined = ([string[]]$bodyLines.ToArray() -join "`n")
+    if (-not $joined.Trim()) { continue }
+    $bl = New-Object System.Collections.Generic.List[string]
+    $bl.Add("<!-- dsh-sync:section=$k -->")
+    $bl.Add((Get-PromptSectionHeading $k))
+    $bl.Add('')
+    foreach ($l in $bodyLines) { $bl.Add([string]$l) }
+    $bl.Add('<!-- /dsh-sync:section -->')
+    $blocks.Add(([string[]]$bl.ToArray() -join "`n"))
+  }
+  if ($blocks.Count -eq 0) { return '' }
+  $preArr = (Get-PromptPreambleLines).Items
+  $pre = ([string[]]$preArr -join "`n")
+  return ($pre + "`n`n" + ([string[]]$blocks.ToArray() -join "`n`n") + "`n")
+}
+
+function Merge-PromptForCapture([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '') {
+  $rp = ConvertFrom-PromptSections $repoText $repoPlatform
+  $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $out = @{}
+  foreach ($k in $rp.Sections.Keys) { $out[$k] = $rp.Sections[$k] }
+  $localKey = Get-PromptPlatformKey $localPlatform
+  if (-not $localKey) { $localKey = 'common' }
+  $lv = ''
+  if ($lp.Sections[$localKey]) { $lv = $lp.Sections[$localKey] }
+  $out[$localKey] = $lv
+  if ($lp.Structured) {
+    $cv = ''
+    if ($lp.Sections['common']) { $cv = $lp.Sections['common'] }
+    $out['common'] = $cv
+  }
+  return (ConvertTo-PromptSectionsText $out)
+}
+
+function Merge-PromptForApply([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '') {
+  $rp = ConvertFrom-PromptSections $repoText $repoPlatform
+  $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $out = [ordered]@{}
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $r = $rp.Sections[$k]
+    $l = $lp.Sections[$k]
+    if ($r) { $out[$k] = $r } elseif ($l) { $out[$k] = $l }
+  }
+  return (ConvertTo-PromptSectionsText $out)
+}

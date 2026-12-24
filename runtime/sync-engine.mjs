@@ -39,6 +39,7 @@ import { extraSkipReason, listPluginDataSlots, looksSecretFile, readExtraConfig 
 import { SETTINGS_SOURCES, settingsSourcePath, zeroVolatileFields } from './settings-sources.mjs'
 import { zipBuild, zipExtract } from './zip.mjs'
 import { portPackageJson, portWorkspaceRegistry, portAgentsMd, translatePortableText, translateWinPath, readPortConfig, portContext, hasWindowsPathMarkers, isValidDepName } from './porting.mjs'
+import { mergePromptForCapture, mergePromptForApply, inferPromptSourcePlatform } from './prompt-merge.mjs'
 
 /** 占位符：仓库里存这些，落地时展开成本机路径。 */
 export const TOKENS = {
@@ -1194,6 +1195,15 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   // 用「用户确认过的根」（config-sync-roots.json）：自选目录必须变成 {{ROOT:x}}，
   // 否则会把本机绝对路径原样带进仓库，换机后对方文件指向一个不存在的目录。
   const roots = readSyncRoots(local.dshHome, local)
+  // 读取写入契约前的旧仓库契约平台：未带分区标记的旧仓库提示按原产出平台归段，而不是误归本机平台。
+  let priorRepoContractOs = '', priorRepoContractFamily = ''
+  try {
+    const c = JSON.parse(readFileSync(join(repoRoot, 'profile', 'host-contract.json'), 'utf8').replace(/^\uFEFF/, ''))
+    if (c && typeof c === 'object') {
+      priorRepoContractOs = typeof c.os === 'string' ? c.os : ''
+      priorRepoContractFamily = typeof c.platformFamily === 'string' ? c.platformFamily : ''
+    }
+  } catch { /* 缺契约或损坏按未知处理 */ }
   const changed = []
   const errors = []
   let files = 0, bytes = 0
@@ -1333,8 +1343,37 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
     if (gatedItem('prompt', 'AGENTS.md')) {
       for (const rel of ['prompt/AGENTS.md', ...LEGACY_LANES.map((lane) => `prompt/${lane}/AGENTS.md`)]) skipScopedItem(scope, repoRoot, rel, skippedByScope, local.dshHome)
     }
-    // 全局提示也只保留一份共享副本；不同系统的路径在拉取时翻译。
-    else copy(join(local.dshHome, 'AGENTS.md'), 'prompt/AGENTS.md')
+    // 共享 AGENTS.md 按平台分区共存：推送只更新本机平台段（通用段在本机已结构化时同步），保留对方平台段。
+    else {
+      const srcPrompt = join(local.dshHome, 'AGENTS.md')
+      if (isFile(srcPrompt)) {
+        try {
+          const dstRel = 'prompt/AGENTS.md'
+          const dst = join(repoRoot, fromRepoPath(dstRel))
+          const rawLocal = readFileSync(srcPrompt, 'utf8')
+          if (hasSecretLeak('AGENTS.md', rawLocal)) {
+            skippedByScope.push('prompt/AGENTS.md: 含凭据/密钥特征，已跳过抓取（仓库已有副本未动）')
+          } else {
+            const localToken = toTokenText(rawLocal, roots).replace(/\r\n/g, '\n')
+            const repoExisting = isFile(dst) ? readFileSync(dst, 'utf8').replace(/^\uFEFF/, '') : ''
+            const localOs = local.os || PLATFORM_LANE
+            const repoPlat = inferPromptSourcePlatform(repoExisting, priorRepoContractOs, priorRepoContractFamily, localOs)
+            const out = mergePromptForCapture({ repoText: repoExisting, localText: localToken, localPlatform: localOs, repoPlatform: repoPlat })
+            if (repoExisting !== out) {
+              mkdirSync(dirname(dst), { recursive: true })
+              writeFileSync(dst, out, 'utf8')
+              changed.push(dstRel)
+            }
+            files += 1
+            bytes += Buffer.byteLength(out, 'utf8')
+          }
+        } catch (e) {
+          errors.push(`prompt/AGENTS.md: ${(e && e.message) || e}`)
+        }
+      } else if (isFile(join(repoRoot, 'prompt', 'AGENTS.md'))) {
+        skippedByScope.push('prompt/AGENTS.md: 本机缺少该文件，仓库保留上一份')
+      }
+    }
     if (gatedItem('prompt', 'prompt-inject.md')) skipScopedItem(scope, repoRoot, 'prompt/prompt-inject.md', skippedByScope, local.dshHome)
     else copy(join(local.dshHome, 'prompt-inject.md'), 'prompt/prompt-inject.md')
   }
@@ -2278,36 +2317,26 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         let liveText = ''
         try { liveText = readFileSync(live, 'utf8') } catch { liveText = '' }
         const rawPrompt = expandTokenText(readFileSync(pickedPrompt.abs, 'utf8'), roots).replace(/\r\n/g, '\n')
-        // 共享根提示来自另一套系统（或含 Windows 路径特征）时翻译；本平台旧 lane 的提示不算外来。
-        const foreignPrompt = hasWindowsPathMarkers(rawPrompt)
-          || (foreign.foreign && pickedPrompt.rel === 'prompt/AGENTS.md')
-        let finalPrompt = rawPrompt
-        if (foreignPrompt) {
-          const ported = portAgentsMd(rawPrompt, getPortCtx())
-          finalPrompt = ported.text
-          const stagePrompt = join(local.dshHome, 'prompt-from-cloud', 'AGENTS.md')
-          if (!dryRun) {
-            try {
-              mkdirSync(dirname(stagePrompt), { recursive: true })
-              writeFileSync(stagePrompt, finalPrompt, 'utf8')
-              written.push('prompt-from-cloud/AGENTS.md（路径已翻译）')
-            } catch (e) { errors.push(`prompt-from-cloud/AGENTS.md: ${(e && e.message) || e}`) }
-          }
-          skippedByScope.push(`prompt/AGENTS.md: 来自另一套系统（${pickedPrompt.rel}），已按本机路径翻译并应用（${ported.hits.length} 处；${ported.misses.length} 处未命中保持原样）`)
-        } else if (pickedPrompt.rel !== 'prompt/AGENTS.md') {
-          skippedByScope.push(`prompt/AGENTS.md: 使用旧平台分区里更新的 ${pickedPrompt.rel}`)
-        }
+        // 平台分区共存（用户确认的设计）：Mac 与 Windows 专属规则同时保留在提示文件各平台段内，
+        // 由 Agent 判断自己当前系统只遵循对应段落；本机非空但仓库尚无的段也保留不丢，不再整份互顶。
+        const repoPlat = inferPromptSourcePlatform(rawPrompt, (snapshot.contract && snapshot.contract.os) || '', (snapshot.contract && snapshot.contract.platformFamily) || '', PLATFORM_LANE)
+        const finalPrompt = mergePromptForApply({ repoText: rawPrompt, localText: liveText, localPlatform: PLATFORM_LANE, repoPlatform: repoPlat })
         const promptMissing = missingTokens(finalPrompt)
         if (promptMissing.length) {
           skipped.push(`prompt/AGENTS.md: 待确认路径 ${promptMissing.join(', ')}（已保留本机提示）`)
           skippedByScope.push(`prompt/AGENTS.md: 含未确认占位符 ${promptMissing.slice(0, 3).join('、')}，未覆盖本机 AGENTS.md（在面板「本机路径」确认后再拉取）`)
-        } else if (liveText !== finalPrompt) {
-          if (dryRun) written.push('AGENTS.md（dryRun）')
-          else {
+        } else {
+          const liveNorm = liveText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+          if (liveNorm === finalPrompt) {
+            // 内容一致不写盘（重复 apply 幂等）
+          } else if (dryRun) {
+            written.push('AGENTS.md（平台分区合并，dryRun）')
+          } else {
             backupContentBeforeWrite(finalPrompt, live, local.dshHome, errors)
             writeFileSync(live, finalPrompt, 'utf8')
-            written.push(foreignPrompt ? 'AGENTS.md（跨平台移植后）' : `AGENTS.md（${pickedPrompt.rel}）`)
+            written.push(`AGENTS.md（平台分区共存合并，${pickedPrompt.rel}）`)
           }
+          skippedByScope.push(`prompt/AGENTS.md: 已按平台分区共存应用（来源 ${pickedPrompt.rel}；macOS/Windows 专属段同时保留，Agent 按当前系统读取对应段）`)
         }
       }
     }
