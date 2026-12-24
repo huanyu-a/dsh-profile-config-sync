@@ -502,11 +502,55 @@ export function listLocalFiles(root) {
       if (e.name === '.git') continue
       const childRel = rel ? `${rel}/${e.name}` : e.name
       if (e.isDirectory()) visit(join(dir, e.name), childRel)
-      else if (e.isFile()) out.push(childRel)
+      else if (e.isFile() && !isConflictBackupName(e.name)) out.push(childRel)
     }
   }
   if (existsSync(root)) visit(root, '')
   return out
+}
+
+/** downloadRepo 冲突留底文件的精确后缀：`<文件名>.conflict-<毫秒时间戳>`。 */
+export function isConflictBackupName(name) {
+  return /\.conflict-\d+$/.test(String(name || ''))
+}
+
+/**
+ * 推送前把本地仓库镜像里的 `.conflict-*` 留底移到 `<dshHome>/backups/webdav-mirror-conflicts/`。
+ *
+ * downloadRepo 发现镜像旧文件与云端不同时，会在镜像目录原地留 `.conflict-<ts>` 副本（保护本地数据）。
+ * 这些副本不属于同步配置，留在镜像目录里既撑大扫描量，也容易被误传上云再拉回来循环污染。
+ * 这里移到备份目录（跨盘用读写字节复制而不是 rename，Windows 上仓库常在 D: 盘而 ~/.dsh 在 C: 盘），
+ * 原文件内容字节不动；即使个别移动失败也不阻断推送（listLocalFiles 本身已跳过它们）。
+ */
+export function archiveLocalConflictBackups(repoRoot, dshHome) {
+  const moved = [], errors = []
+  if (!repoRoot || !existsSync(repoRoot)) return { moved, errors }
+  const backupRoot = join(String(dshHome || ''), 'backups', 'webdav-mirror-conflicts')
+  const visit = (dir, rel) => {
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch (e) {
+      errors.push(`${rel || '.'}: 目录读取失败 ${(e && e.message) || e}`)
+      return
+    }
+    for (const e of entries) {
+      if (e.name === '.git') continue
+      const childRel = rel ? `${rel}/${e.name}` : e.name
+      const full = join(dir, e.name)
+      if (e.isDirectory()) { visit(full, childRel); continue }
+      if (!e.isFile() || !isConflictBackupName(e.name)) continue
+      try {
+        const dst = join(backupRoot, ...childRel.split('/'))
+        mkdirSync(dirname(dst), { recursive: true })
+        writeFileSync(dst, readFileSync(full))
+        rmSync(full, { force: true })
+        moved.push(childRel)
+      } catch (e) {
+        errors.push(`${childRel}: 归档失败 ${(e && e.message) || e}`)
+      }
+    }
+  }
+  visit(repoRoot, '')
+  return { moved, errors }
 }
 
 
@@ -993,6 +1037,22 @@ export async function purgeStaleLocksFromCloud(w) {
     if (!/(^|\/)session\.lock$/.test(String(k))) continue
     const r = await deleteRemote(w, k)
     if (r && r.ok) deleted.push(k)
+    else errors.push(`${k}: ${(r && (r.error || r.status)) || '删除失败'}`)
+  }
+  return { ok: errors.length === 0, deleted, errors }
+}
+
+/** 清掉老版本上传到云端的 `.conflict-<ts>` 镜像留底副本（按精确后缀删，不动正常配置）。 */
+export async function purgeConflictBackupsFromCloud(w) {
+  const deleted = [], errors = []
+  if (!w || !w.enabled) return { ok: true, deleted, errors }
+  const meta = await listRemoteMeta(w, '')
+  if (!meta || typeof meta.keys !== 'function') return { ok: true, deleted, errors }
+  for (const k of meta.keys()) {
+    const name = String(k).split('/').pop()
+    if (!isConflictBackupName(name) || !isSafeRemoteRel(String(k))) continue
+    const r = await deleteRemote(w, String(k))
+    if (r && r.ok) deleted.push(String(k))
     else errors.push(`${k}: ${(r && (r.error || r.status)) || '删除失败'}`)
   }
   return { ok: errors.length === 0, deleted, errors }

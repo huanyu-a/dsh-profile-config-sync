@@ -210,6 +210,8 @@ conversations/session-index.json  conversations/session_projcache/s1.json
 
 Windows 的 PowerShell 与 macOS/Linux 的 Node 引擎都读这一份文件、都把整份传给 `runtime/webdav.mjs`，所以 UA 在两条路径上行为一致。
 
+WebDAV 下载时若本地下载镜像（仓库目录）里的旧文件与云端不同，会把旧文件在镜像目录留底成 `<文件>.conflict-<时间戳>` 副本（不是 `~/.dsh` 生效配置）；这类留底副本**不会上传到 WebDAV**。推送时本地镜像里的 `.conflict-*` 会先移到 `~/.dsh/backups/webdav-mirror-conflicts/` 保留原文，并顺带把云端历史遗留的 `.conflict-<时间戳>` 副本清掉（不影响 `settings/conflict-notes.json` 之类正常文件）。
+
 ## 反馈附件的机制（0.6.48）
 1. 面板选文件（图片 / 视频 / 日志，最多 4 个、单个 ≤ 20 MB），读成 base64 随提交一起发（该路由的请求体上限单独放宽到 160 MB，其余路由仍是 64 KB）。
 2. 服务端先校验（类型白名单 / 体积 / 可读性），不合格的**逐条报错**，不静默丢弃。

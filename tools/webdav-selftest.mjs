@@ -27,6 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   downloadRepo, normalizeWebdav, secretSkipReason, testConnection, uploadRepo,
+  listLocalFiles, archiveLocalConflictBackups, purgeConflictBackupsFromCloud,
 } from '../runtime/webdav.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -328,6 +329,57 @@ try {
       uploadProgressLines({ phase: 'upload', done: i, total: 9, uploaded: 0, skipped: 0, errors: 1, lastError: `f.txt: 原因${i}` }, st)
     }
     check('失败原因最多 12 条（够定位、又不淹没日志）', st.lines === 12, `实际 ${st.lines}`)
+  }
+
+  // 10) `.conflict-<ts>` 镜像留底：不上传、本地归档不丢字节、云端历史清理不误伤正常文件
+  {
+    const wCf = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'cf-clean', syncMode: 'webdav' })
+    const repoCf = join(stage, 'repoCf')
+    put(repoCf, 'prompt/AGENTS.md', '# clean cloud v1\n')
+    put(repoCf, 'settings/conflict-notes.json', '{"keep":true}\n') // 名字含 conflict 但非 .conflict-<ts>，必须正常上传
+    const upBase = await uploadRepo(wCf, repoCf)
+    check('.conflict 测试基线：正常文件上传成功', upBase.ok === true, upBase.errors.join('; '))
+
+    // 在本地镜像里制造历史留底副本（与 downloadRepo 冲突时生成的格式一致），外加云端历史脏数据
+    put(repoCf, 'prompt/AGENTS.md.conflict-1797430048092', '# mirror leftover 1\n')
+    put(repoCf, 'settings/x.json.conflict-1797430049189', '{"old":true}\n')
+    mkdirSync(join(davRoot, 'cf-clean', 'settings'), { recursive: true })
+    writeFileSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1795884400711'), 'cloud junk 1')
+    writeFileSync(join(davRoot, 'cf-clean', 'settings', 'y.json.conflict-1795884400999'), 'cloud junk 2')
+
+    // ① 只跑上传（未归档）：.conflict-* 也绝不能上云，而正常含 conflict 字样的文件要传
+    const upFiltered = await uploadRepo(wCf, repoCf)
+    check('上传扫描排除 .conflict-*（同时不误伤 settings/conflict-notes.json）',
+      upFiltered.ok === true
+      && listLocalFiles(repoCf).includes('settings/conflict-notes.json')
+      && !listLocalFiles(repoCf).some((rel) => /\.conflict-\d+$/.test(rel))
+      && !existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1797430048092'))
+      && !existsSync(join(davRoot, 'cf-clean', 'settings', 'x.json.conflict-1797430049189')),
+      `uploaded=${JSON.stringify(upFiltered.uploaded)} errors=${JSON.stringify(upFiltered.errors)}`)
+
+    // ② 清云端历史脏副本：只删 .conflict-<ts>，不动正常文件与 conflict-notes.json
+    const cfPurge = await purgeConflictBackupsFromCloud(wCf)
+    check('云端历史 .conflict-* 被精确清掉，正常配置保留',
+      cfPurge.ok === true && cfPurge.deleted.length === 2
+      && !existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1795884400711'))
+      && !existsSync(join(davRoot, 'cf-clean', 'settings', 'y.json.conflict-1795884400999'))
+      && existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md'))
+      && existsSync(join(davRoot, 'cf-clean', 'settings', 'conflict-notes.json')),
+      `deleted=${JSON.stringify(cfPurge.deleted)} errors=${JSON.stringify(cfPurge.errors)}`)
+
+    // ③ 本地归档：副本移到 backups/webdav-mirror-conflicts 且字节不变，镜像目录清干净，重复执行幂等
+    const fakeHome = join(stage, 'fakeHomeCf')
+    const arch1 = archiveLocalConflictBackups(repoCf, fakeHome)
+    const arch2 = archiveLocalConflictBackups(repoCf, fakeHome)
+    const archivedA = join(fakeHome, 'backups', 'webdav-mirror-conflicts', 'prompt', 'AGENTS.md.conflict-1797430048092')
+    const archivedB = join(fakeHome, 'backups', 'webdav-mirror-conflicts', 'settings', 'x.json.conflict-1797430049189')
+    check('本地镜像 .conflict-* 归档到 backups 保留原文且幂等',
+      arch1.moved.length === 2 && arch2.moved.length === 0 && arch1.errors.length === 0
+      && existsSync(archivedA) && String(readFileSync(archivedA, 'utf8')) === '# mirror leftover 1\n'
+      && existsSync(archivedB) && String(readFileSync(archivedB, 'utf8')) === '{"old":true}\n'
+      && !existsSync(join(repoCf, 'prompt', 'AGENTS.md.conflict-1797430048092'))
+      && existsSync(join(repoCf, 'settings', 'conflict-notes.json')),
+      `moved1=${JSON.stringify(arch1.moved)} errors=${JSON.stringify(arch1.errors)}`)
   }
 } catch (e) {
   check('WebDAV 自检未抛异常', false, String((e && e.stack) || e))

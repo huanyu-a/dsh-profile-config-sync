@@ -31,7 +31,7 @@ import {
 import { buildContract, checkContract, contractText, profileSnapshot } from './contract.mjs'
 import { listMachines, localMachineInfo, writeMachineInfo } from './machines.mjs'
 import {
-  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, deletePrefixes,
+  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, purgeConflictBackupsFromCloud, archiveLocalConflictBackups, deletePrefixes,
   PRIVATE_KEY_BODY_RE, SSH_KEY_NAME_RE,
 } from './webdav.mjs'
 import { applyConversations, captureConversations, conversationPendingRoots, resolveGuardScript } from './conversations.mjs'
@@ -3469,6 +3469,10 @@ export async function runCli(argv) {
         console.log(pushed.err || pushed.out || '已推送')
       }
       if (useWebdav) {
+        // downloadRepo 留在本地镜像里的 `.conflict-<ts>` 留底不是配置内容：先移到 backups，绝不上传
+        const arch = archiveLocalConflictBackups(repoRoot, dshHome)
+        if (arch.moved.length) console.log(`本地镜像清理：已把 ${arch.moved.length} 个 .conflict-* 留底副本移到备份目录（不上传）`)
+        for (const e of arch.errors) console.error(`  [!] ${e}`)
         // 「删除云端副本」队列必须在上传**之前**消费：先删掉被排除/关组的那些，
         // 再传剩下的。顺序反了会把刚删的又传回去（PS 侧 sync.ps1 也是这个顺序）。
         const delQ = readCloudDeleteQueue(dshHome)
@@ -3488,6 +3492,9 @@ export async function runCli(argv) {
         for (const e of purge.errors) console.error(`  [!] ${e}`)
         if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
         for (const e of lockPurge.errors) console.error(`  [!] ${e}`)
+        const cfPurge = await purgeConflictBackupsFromCloud(w)
+        if (cfPurge.deleted.length) console.log(`云端清理：删除 ${cfPurge.deleted.length} 个历史 .conflict-* 留底副本（非配置内容）`)
+        for (const e of cfPurge.errors) console.error(`  [!] ${e}`)
         return up.ok ? 0 : 1
       }
       return 0
