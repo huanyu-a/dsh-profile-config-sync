@@ -91,16 +91,16 @@ conversations/session-index.json  conversations/session_projcache/s1.json
   - `cordis.patch.yml` 逐条翻译：路径在本机找不到、或本机没装对应插件（非 `@deepseek-ai/*` 且不在依赖里）的条目保留本机同 id 版本或跳过，记入 `skippedByScope`；模型段取共享 `profile/models.yml`（翻译后整段应用）；
   - `AGENTS.md` 按本机路径翻译后应用，覆盖前备份，翻译后的版本留档 `prompt-from-cloud/AGENTS.md`；含 Windows 路径特征、或共享根提示来自另一套系统时翻译（本机不存在的 POSIX 绝对路径也记 miss），否则原样应用；
   - 原始启动文件留档 `profile-from-cloud/raw/`，`pnpm-workspace.yaml` / `cordis.yml` 的翻译版留 `profile-from-cloud/`；工作区登记表翻译后按 id 合并（`dsh-workspaces.json` 那份不整份覆盖）。
-- PowerShell（Windows）侧读写共享根并展开占位符，不做逐路径移植合并（跨平台移植合并做在 Node 引擎侧）。
+- PowerShell（Windows）侧读写共享根并展开占位符，`cordis.patch.yml` 不做逐条移植合并（跨平台 patch 移植合并做在 Node 引擎侧；跨平台共享根 `AGENTS.md` 见下条说明）。
   - **#34 安全恢复（PowerShell 与 Node 一致的保护边界）**：不再因缺根目录 `profile\package.json` 直接退出；按「共享根 → 本平台旧分区 → 外平台旧分区」解析唯一来源目录 `$ProfileSourceDir`（契约也从同目录读，绝不拼接）。缺 `package.json`、仅有外平台 `profile/darwin`/`profile/linux`、契约损坏或宿主版本不符时保留本机启动配置、暂存到 `profile-from-cloud/raw/`，继续按 scope 恢复提示词 / Skills / 预设等；保留启动配置时不跑 `pnpm install` / 链接清理、不触发 bundle 硬失败；共享 `models.yml` 仍更新模型段（空或残留占位符则保留本机）。两端都写 `apply-last-result.json`（`status: full|partial`）。
-  - **外平台分区提示**：仅当共享根与本平台分区都没有提示时才考虑外平台 `prompt/<os>/AGENTS.md`：翻译后暂存到 `prompt-from-cloud/AGENTS.md`，本机已有手写提示不覆盖（明确报未合并，可在面板合并预览）。共享根 `prompt/AGENTS.md` 按共享规则应用。
+  - **外平台分区提示**：仅当共享根与本平台分区都没有提示时才考虑外平台 `prompt/<os>/AGENTS.md`：翻译后暂存到 `prompt-from-cloud/AGENTS.md`，本机已有手写提示不覆盖（明确报未合并，可在面板合并预览）。共享根 `prompt/AGENTS.md` 按共享规则应用（契约显示来自另一套系统时，PowerShell 侧也会把 `/Users/<name>` 映射到本机 `$HOME`、加移植来源说明头、留档 `prompt-from-cloud/AGENTS.md` 并在备份后应用，与 Node 侧及 README「翻译后应用并留档」对齐）。
 
 ### AGENTS.md 显式合并与冲突保护（issue #35，未发布）
 
 - 普通冲突项仍只有「用本机 / 用云端 / 还原」，只有 `AGENTS.md` 有「合并预览」（冲突行按钮 + 「跨端状态」区常驻合并工具卡）。
 - 合并实现 `runtime/prompt-merge.mjs`：有 `baseText` 走 diff3 三方合并，无基线走双边 LCS 差异人工选段（`local` / `cloud` / `both` / `custom`）；冲突未解决时返回 `hasConflicts:true, mergedText:''`（绝不带标记或半截稿落地）。
-- 接口复用 `/config-sync/conflict`（POST `action: 'prompt-preview' | 'prompt-commit'`，仍保持 13 条路由）：提交前核对预览时的 `localHash` / `cloudHash`（不一致 409 `stale`）、校验非空且无冲突标记、`prompt/AGENTS.md` scope 关闭返回 403；先备份双方并校验哈希，严格原子 `rename` 写入（失败回滚，不退回非原子直写）。
-- 冲突清单模式（传 `conflictItemPath`）写 `<backupDir>/合并-Merged/<path>` 并置 `choice='merge'`，由下次「立即拉取」的 `sync.ps1`（`Resolve-ConflictChoices` 先整批校验合并文件再快进、`Restore-MergedKept` 写回）落地；普通保存选择不会抹掉 `'merge'`。日常合并模式写 `~/.dsh/AGENTS.md`（可选写仓库工作区并 `toTokenText` 转回占位符），外平台分区来源绝不改写对方分区文件；两种模式都不自动推送。
+- 接口复用 `/config-sync/conflict`（POST `action: 'prompt-preview' | 'prompt-commit'`，仍保持 13 条路由）：提交前核对预览时的 `localHash` / `cloudHash`，写仓库时另强制校验 `repoWriteHash`（写回目标文件的哈希，缺失/非 64 位 hex 返回 400 `missing-repo-write-hash`，不一致 409 `stale`）、校验非空且无冲突标记、`prompt/AGENTS.md` scope 关闭返回 403；先备份双方并校验哈希，严格原子 `rename` 写入（失败回滚，不退回非原子直写）。
+- 冲突清单模式（传 `conflictItemPath`）写 `<backupDir>/合并-Merged/<path>` 并置 `choice='merge'`，由下次「立即拉取」的 `sync.ps1`（`Resolve-ConflictChoices` 先整批校验合并文件再快进、`Restore-MergedKept` 写回）落地；普通保存选择不会抹掉 `'merge'`。日常合并模式写 `~/.dsh/AGENTS.md`（可选写仓库工作区并 `toTokenText` 转回占位符；写回目标统一为共享根 `prompt/AGENTS.md`，避免本平台旧 lane 写回后被共享根遮蔽），分区来源绝不改写分区文件本身；两种模式都不自动推送。
 
 ### 初始化推送 / 首次拉取安全门禁（Node 引擎，PR #31 议题独立实现）
 

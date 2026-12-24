@@ -4182,7 +4182,7 @@ if (!IS_WIN) {
     writeFileSync(localPromptPath, '# 别人刚写的新提示（不可覆盖）\n')
     const stale = await postConflict({
       action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: pResolved.body.mergedText || '# x\n',
-      localHash: p1.body.localHash, cloudHash: p1.body.cloudHash, writeRepo: true,
+      localHash: p1.body.localHash, cloudHash: p1.body.cloudHash, repoWriteHash: p1.body.repoWriteHash, writeRepo: true,
     })
     check('prompt-commit：预览后本机文件被修改 → 409 stale 拒绝写入，保留新内容',
       stale.status === 409 && stale.body.code === 'stale' && readFileSync(localPromptPath, 'utf8').includes('别人刚写的新提示'), JSON.stringify(stale))
@@ -4201,7 +4201,7 @@ if (!IS_WIN) {
     const beforeRepo = readFileSync(cloudPromptPath, 'utf8')
     const cOk = await postConflict({
       action: 'prompt-commit', sourcePath: 'prompt/AGENTS.md', mergedText: pvBoth.body.mergedText,
-      localHash: pvBoth.body.localHash, cloudHash: pvBoth.body.cloudHash, writeRepo: true,
+      localHash: pvBoth.body.localHash, cloudHash: pvBoth.body.cloudHash, repoWriteHash: pvBoth.body.repoWriteHash, writeRepo: true,
     })
     check('prompt-commit：确认后原子写入本机与仓库工作区，写前备份双方原始内容，不自动推送',
       cOk.status === 200 && cOk.body.ok === true && cOk.body.autoPushed === false
@@ -4225,11 +4225,73 @@ if (!IS_WIN) {
     } else var pvFUse = pvF
     const cf = await postConflict({
       action: 'prompt-commit', sourcePath: foreignRel, mergedText: fText,
-      localHash: pvFUse.body.localHash, cloudHash: pvFUse.body.cloudHash, writeRepo: true,
+      localHash: pvFUse.body.localHash, cloudHash: pvFUse.body.cloudHash, repoWriteHash: pvFUse.body.repoWriteHash, writeRepo: true,
     })
     check('prompt-commit：外平台分区只作合并来源，对方分区文件字节不变（写仓库时落到共享根）',
       cf.status === 200 && cf.body.repoWriteRel === 'prompt/AGENTS.md'
       && readFileSync(join(pmRepo, ...foreignRel.split('/')), 'utf8') === '# 外平台分区提示（不可被改写）\n', JSON.stringify(cf))
+
+    // ── Issue #37（#35 复检评论）回归：repoWriteHash 强制门禁、写回目标防过期与本平台 lane 不被共享根遮蔽 ──
+    const previewAllBoth = async (sourceRel) => {
+      const first = await postConflict({ action: 'prompt-preview', sourcePath: sourceRel })
+      if (!first.body || !first.body.hasConflicts) return first
+      const resMap = Object.fromEntries((first.body.conflicts || []).map((c) => [c.index, 'both']))
+      return postConflict({ action: 'prompt-preview', sourcePath: sourceRel, resolutions: resMap })
+    }
+
+    const pvNoHash = await previewAllBoth(foreignRel)
+    const beforeNoHashLocal = readFileSync(localPromptPath, 'utf8')
+    const beforeNoHashRoot = readFileSync(cloudPromptPath, 'utf8')
+    const cNoHash = await postConflict({
+      action: 'prompt-commit', sourcePath: foreignRel, mergedText: pvNoHash.body.mergedText,
+      localHash: pvNoHash.body.localHash, cloudHash: pvNoHash.body.cloudHash, writeRepo: true,
+    })
+    check('prompt-commit（#37 缺陷2）：writeRepo=true 未传 repoWriteHash → 400 missing-repo-write-hash，目标与本机均不写',
+      pvNoHash.status === 200 && Boolean(pvNoHash.body.mergedText)
+      && cNoHash.status === 400 && cNoHash.body.code === 'missing-repo-write-hash'
+      && readFileSync(localPromptPath, 'utf8') === beforeNoHashLocal
+      && readFileSync(cloudPromptPath, 'utf8') === beforeNoHashRoot,
+      JSON.stringify({ cNoHash, local: readFileSync(localPromptPath, 'utf8') }))
+
+    writeFileSync(localPromptPath, 'local-alpha\nshared-mid\n')
+    writeFileSync(join(pmRepo, ...foreignRel.split('/')), 'cloud-beta\nshared-mid\n')
+    writeFileSync(cloudPromptPath, 'ROOT_VERSION_1\n')
+    const pvTarget = await previewAllBoth(foreignRel)
+    writeFileSync(cloudPromptPath, 'ROOT_VERSION_2_NEWER_CLOUD_CHANGE\n')
+    const cTargetStale = await postConflict({
+      action: 'prompt-commit', sourcePath: foreignRel, mergedText: pvTarget.body.mergedText,
+      localHash: pvTarget.body.localHash, cloudHash: pvTarget.body.cloudHash, repoWriteHash: pvTarget.body.repoWriteHash,
+      writeRepo: true,
+    })
+    check('prompt-commit（#37 缺陷2）：来源 lane 未变但写回目标共享根预览后变化 → 409 stale，共享根新内容不丢',
+      pvTarget.status === 200 && Boolean(pvTarget.body.mergedText)
+      && cTargetStale.status === 409 && cTargetStale.body.code === 'stale'
+      && readFileSync(cloudPromptPath, 'utf8') === 'ROOT_VERSION_2_NEWER_CLOUD_CHANGE\n'
+      && readFileSync(localPromptPath, 'utf8') === 'local-alpha\nshared-mid\n'
+      && readFileSync(join(pmRepo, ...foreignRel.split('/')), 'utf8') === 'cloud-beta\nshared-mid\n',
+      JSON.stringify({ cTargetStale, root: readFileSync(cloudPromptPath, 'utf8') }))
+
+    const nativeLane = process.platform === 'win32' ? 'win32' : process.platform === 'linux' ? 'linux' : 'darwin'
+    const nativeRel = `prompt/${nativeLane}/AGENTS.md`
+    mkdirSync(join(pmRepo, 'prompt', nativeLane), { recursive: true })
+    const nativeLaneRaw = `# NATIVE_LANE_SOURCE_${nativeLane}\nnative lane body\n`
+    writeFileSync(join(pmRepo, ...nativeRel.split('/')), nativeLaneRaw)
+    writeFileSync(cloudPromptPath, '# SHARED_ROOT_ORIGINAL\n')
+    writeFileSync(localPromptPath, '# LOCAL_MERGE_BASE\n')
+    const pvNative = await previewAllBoth(nativeRel)
+    const cNative = await postConflict({
+      action: 'prompt-commit', sourcePath: nativeRel, mergedText: pvNative.body.mergedText,
+      localHash: pvNative.body.localHash, cloudHash: pvNative.body.cloudHash, repoWriteHash: pvNative.body.repoWriteHash,
+      writeRepo: true,
+    })
+    check('prompt-commit（#37 缺陷1+3）：传 repoWriteHash 不触发 TDZ；本平台 lane 来源写回共享根而非被遮蔽的分区文件',
+      pvNative.status === 200 && Boolean(pvNative.body.mergedText)
+      && pvNative.body.repoWriteHash !== pvNative.body.cloudHash
+      && cNative.status === 200 && cNative.body.ok === true && cNative.body.repoWriteRel === 'prompt/AGENTS.md'
+      && (cNative.body.written || []).includes('repo:prompt/AGENTS.md')
+      && readFileSync(cloudPromptPath, 'utf8').includes(`NATIVE_LANE_SOURCE_${nativeLane}`)
+      && readFileSync(join(pmRepo, ...nativeRel.split('/')), 'utf8') === nativeLaneRaw,
+      JSON.stringify({ cNative, root: readFileSync(cloudPromptPath, 'utf8') }))
 
     writeFileSync(join(pmHome, SCOPE), JSON.stringify({ version: 1, groups: { prompt: { enabled: false } } }))
     const pvOff = await postConflict({ action: 'prompt-preview', sourcePath: 'prompt/AGENTS.md' })
@@ -4478,9 +4540,77 @@ Write-Output ("HITS=" + $script:transHits)`
         r.status === 0 && String(r.stdout).includes(expectedOut) && String(r.stdout).includes('HITS=2'),
         `status=${r.status}\nstdout=${r.stdout}\nexpected=${expectedOut}\nstderr=${String(r.stderr).slice(-300)}`)
     } finally { rmSync(testDir, { recursive: true, force: true }) }
+    // Issue #37（#33 复检）：真实 pwsh 跑 apply.ps1 —— 跨平台共享根 prompt/AGENTS.md 翻译路径、加来源头、留档并备份后应用；同平台共享根不加外平台头
+    const ps37Root = mkdtempSync(join(tmpdir(), 'cfg-sync-ps37-'))
+    try {
+      const scope37 = JSON.stringify({
+        version: 1,
+        groups: {
+          conversations: { enabled: false }, workspace: { enabled: false }, settings: { enabled: false },
+          'local-plugins': { enabled: false }, 'plugin-data': { enabled: false }, extra: { enabled: false },
+          presets: { enabled: false }, skills: { enabled: false },
+        },
+      })
+      const runPsApply = (repoDir, homeDir, appDir) => spawnSync(pwshBin, [
+        '-NoProfile', '-File', join(rtRoot, 'apply.ps1'),
+        '-RepoRoot', repoDir, '-DshHome', homeDir, '-AppRoot', appDir, '-WorkspaceHome', join(ps37Root, 'ws'),
+        '-SkipInstall', '-Force', '-SkipWorkspace', '-SkipMnemon', '-NoResetNotices',
+      ], { env: { ...process.env, USERPROFILE: ps37Root }, encoding: 'utf8', timeout: 60000 })
+
+      const mkPsCase = (name, contract, cloudPrompt) => {
+        const base = join(ps37Root, name)
+        const repoDir = join(base, 'repo'), homeDir = join(base, 'home'), appDir = join(base, 'app')
+        mkdirSync(join(repoDir, 'profile'), { recursive: true })
+        mkdirSync(join(repoDir, 'prompt'), { recursive: true })
+        mkdirSync(join(homeDir, 'profiles', 'desktop'), { recursive: true })
+        mkdirSync(join(appDir, 'resources', 'app'), { recursive: true })
+        mkdirSync(join(appDir, 'Contents', 'Resources', 'app'), { recursive: true })
+        writeFileSync(join(appDir, 'resources', 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.4' }))
+        writeFileSync(join(appDir, 'Contents', 'Resources', 'app', 'package.json'), JSON.stringify({ version: '0.3.0-rc.4' }))
+        writeFileSync(join(repoDir, 'profile', 'host-contract.json'), JSON.stringify(contract))
+        writeFileSync(join(repoDir, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+        writeFileSync(join(repoDir, 'profile', 'cordis.patch.yml'), '- id: auto-continue\n')
+        writeFileSync(join(repoDir, 'prompt', 'AGENTS.md'), cloudPrompt)
+        writeFileSync(join(homeDir, 'AGENTS.md'), '# LOCAL_HANDWRITTEN\nWINDOWS_ONLY_RULE\n')
+        writeFileSync(join(homeDir, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+        writeFileSync(join(homeDir, 'profiles', 'desktop', 'cordis.patch.yml'), '- id: auto-continue\n')
+        writeFileSync(join(homeDir, 'config-sync-scope.json'), scope37)
+        return { base, repoDir, homeDir, appDir }
+      }
+
+      const foreignCase = mkPsCase('foreign', { appVersion: '0.3.0-rc.4', electronVersion: '44.11.5', platforms: ['darwin'], platformFamily: 'posix', os: 'darwin', arch: 'arm64' }, '# MAC_SHARED_PROMPT\nMAC_SHARED_RULE: always use zsh and /Users/someone/work\n')
+      const rf1 = runPsApply(foreignCase.repoDir, foreignCase.homeDir, foreignCase.appDir)
+      const live37 = readFileSync(join(foreignCase.homeDir, 'AGENTS.md'), 'utf8')
+      const homeFwd37 = String(process.env.HOME || '').replace(/\\/g, '/')
+      const stagePath37 = join(foreignCase.homeDir, 'prompt-from-cloud', 'AGENTS.md')
+      const bkDir37 = readdirSync(join(foreignCase.homeDir, 'backups')).filter((d) => d.startsWith('config-'))[0] || ''
+      const bkAgents37 = bkDir37 ? readFileSync(join(foreignCase.homeDir, 'backups', bkDir37, 'AGENTS.md'), 'utf8') : ''
+      const rf2 = runPsApply(foreignCase.repoDir, foreignCase.homeDir, foreignCase.appDir)
+      const live37Again = readFileSync(join(foreignCase.homeDir, 'AGENTS.md'), 'utf8')
+      check('真实 pwsh apply.ps1（#37/#33 复检）：跨平台共享根提示翻译 /Users 路径、加移植说明、留档 prompt-from-cloud 且原手写提示已备份、重复执行幂等',
+        rf1.status === 0 && rf2.status === 0
+        && live37.includes('# MAC_SHARED_PROMPT') && live37.includes(`${homeFwd37}/work`) && !live37.includes('/Users/someone/work')
+        && live37.includes('本文件由 dsh-profile-config-sync 从另一套系统的仓库移植')
+        && existsSync(stagePath37) && readFileSync(stagePath37, 'utf8') === live37
+        && bkAgents37.includes('WINDOWS_ONLY_RULE')
+        && live37 === live37Again,
+        `rf1=${rf1.status} rf2=${rf2.status} stderr=${String(rf1.stderr).slice(-300)} live=${live37.slice(0, 300)}`)
+
+      const sameCase = mkPsCase('sameos', { appVersion: '0.3.0-rc.4', electronVersion: '44.11.5', platforms: ['win32'], platformFamily: 'windows', os: 'win32', arch: 'x64' }, '# WIN_SHARED\nplain shared prompt\n')
+      const rs1 = runPsApply(sameCase.repoDir, sameCase.homeDir, sameCase.appDir)
+      const liveSame37 = readFileSync(join(sameCase.homeDir, 'AGENTS.md'), 'utf8')
+      check('真实 pwsh apply.ps1：同平台共享根提示仍按原样展开应用，不添加跨平台移植说明头',
+        rs1.status === 0 && liveSame37 === '# WIN_SHARED\nplain shared prompt\n' && !existsSync(join(sameCase.homeDir, 'prompt-from-cloud', 'AGENTS.md')),
+        `rs1=${rs1.status} stderr=${String(rs1.stderr).slice(-300)} live=${liveSame37.slice(0, 200)}`)
+    } finally {
+      rmSync(ps37Root, { recursive: true, force: true })
+    }
   } else {
-    console.log('  [SKIP] 真实 pwsh 路径翻译脚本块测试（未找到 tmp 下的 pwsh）')
+    console.log('  [SKIP] 真实 pwsh 路径翻译与共享根 apply 测试（未找到 tmp 下的 pwsh）')
   }
+  check('PowerShell apply 对跨平台共享根 AGENTS.md 走 /Users 映射与移植留档分支（静态护栏）',
+    psApply.includes("elseif ($promptMode -eq 'shared' -and $foreignPlatform -and $f -eq 'AGENTS.md')")
+    && psApply.includes('从另一套系统的仓库移植：路径已按本机实际情况改写'))
 }
 
 // ── pr31-audit 复核 R1–R9 回归：防泄露、空树 lease、unborn HEAD 探测与缓存、骨架 exclude、watcher 安全、根展开 ──

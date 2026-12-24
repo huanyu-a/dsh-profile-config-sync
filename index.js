@@ -4723,6 +4723,12 @@ function repoAbsForPromptRel(repo, rel) {
   return join(repo, ...rel.split('/'))
 }
 
+function promptRepoWriteRel(writeRepo = true) {
+  // 写回仓库统一落共享根 prompt/AGENTS.md：两端 apply 都优先读共享根，
+  // 写进平台 lane（含本平台 lane）会被共享根遮蔽；外平台 lane 也只作来源读取、不改写对方分区。
+  return writeRepo ? 'prompt/AGENTS.md' : ''
+}
+
 function promptMergeCommonInfo(repo, dshHome) {
   const localPath = join(dshHome, 'AGENTS.md')
   const localExists = isFile(localPath)
@@ -4807,6 +4813,8 @@ function handlePromptPreview(req, res, body, dshHome, config) {
     cloud: cloudExpanded,
     resolutions: body.resolutions || null,
   })
+  const repoWriteRel = promptRepoWriteRel(true)
+  const repoWriteAbs = repo ? repoAbsForPromptRel(repo, repoWriteRel) : ''
   sendJson(res, 200, {
     ok: true,
     conflictMode,
@@ -4820,9 +4828,8 @@ function handlePromptPreview(req, res, body, dshHome, config) {
     cloudText: cloudExpanded,
     localHash,
     cloudHash,
-    repoWriteHash: hashPromptText(repo && isFile(repoAbsForPromptRel(repo, sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform ? 'prompt/AGENTS.md' : sourcePath))
-      ? readFileSync(repoAbsForPromptRel(repo, sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform ? 'prompt/AGENTS.md' : sourcePath), 'utf8')
-      : ''),
+    repoWriteRel,
+    repoWriteHash: hashPromptText(repoWriteAbs && isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : ''),
     hasConflicts: r.hasConflicts,
     unresolvedCount: r.unresolvedCount,
     mergedText: r.text,
@@ -4938,10 +4945,23 @@ function handlePromptCommit(req, res, body, dshHome, config) {
   const repo = resolveRepo(config?.repoPath, dshHome).repo || ''
   const cloudPath = repo ? repoAbsForPromptRel(repo, sourcePath) : ''
   const writeRepo = body.writeRepo !== false
+  const repoWriteRel = promptRepoWriteRel(writeRepo)
+  const repoWriteAbs = writeRepo && repo ? repoAbsForPromptRel(repo, repoWriteRel) : ''
+  if (writeRepo && !hex64.test(String(body.repoWriteHash || ''))) {
+    sendJson(res, 400, {
+      ok: false,
+      code: 'missing-repo-write-hash',
+      error: t('写回仓库缺少预览时的目标文件哈希（repoWriteHash），请重新生成预览后再确认', 'Missing repoWriteHash from preview for repo write; please preview again before confirming'),
+    })
+    return
+  }
+  if (writeRepo && (!repo || !isDir(repo) || !repoWriteAbs)) {
+    throw new Error(t('仓库目录不可用，无法写入仓库工作区的提示词（未改动本机文件）', 'Repo directory is unavailable; local file was not changed'))
+  }
   const curLocalRaw = isFile(localPath) ? readFileSync(localPath, 'utf8') : ''
   const curCloudRaw = cloudPath && isFile(cloudPath) ? readFileSync(cloudPath, 'utf8') : ''
 
-  // 提交前核对两侧哈希：预览后任一侧变了都必须重新预览，绝不覆盖别人的新改动
+  // 提交前核对本机、来源与仓库写回目标哈希：预览后任一处变了都必须重新预览，绝不覆盖别人的新改动
   if (hashPromptText(curLocalRaw) !== body.localHash) {
     sendJson(res, 409, {
       ok: false,
@@ -4950,7 +4970,7 @@ function handlePromptCommit(req, res, body, dshHome, config) {
     })
     return
   }
-  if (writeRepo && hex64.test(String(body.repoWriteHash || '')) && hashPromptText(repoWriteAbs && isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : '') !== body.repoWriteHash) {
+  if (writeRepo && hashPromptText(isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : '') !== body.repoWriteHash) {
     sendJson(res, 409, {
       ok: false,
       code: 'stale',
@@ -4967,13 +4987,6 @@ function handlePromptCommit(req, res, body, dshHome, config) {
     return
   }
 
-  // 外平台分区文件只作为来源读取，绝不改写对方云端分区；写回仓库时改写到共享根或本平台分区
-  const foreignLaneSource = sourcePath !== 'prompt/AGENTS.md' && sourcePath.split('/')[1] !== process.platform
-  const repoWriteRel = writeRepo ? (foreignLaneSource ? 'prompt/AGENTS.md' : sourcePath) : ''
-  const repoWriteAbs = writeRepo ? (repo ? repoAbsForPromptRel(repo, repoWriteRel) : '') : ''
-  if (writeRepo && (!repo || !isDir(repo) || !repoWriteAbs)) {
-    throw new Error(t('仓库目录不可用，无法写入仓库工作区的提示词（未改动本机文件）', 'Repo directory is unavailable; local file was not changed'))
-  }
   const curRepoWriteRaw = repoWriteAbs && isFile(repoWriteAbs) ? readFileSync(repoWriteAbs, 'utf8') : ''
 
   const roots = promptTokenRoots(dshHome, config)

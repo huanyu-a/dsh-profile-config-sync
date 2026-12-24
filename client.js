@@ -1696,6 +1696,7 @@ window.__ModuleLoader__.load({
             mergedText: editText,
             localHash: preview.localHash,
             cloudHash: preview.cloudHash,
+            repoWriteHash: preview.repoWriteHash,
             writeRepo,
           }
           if (props.conflictItemPath) payload.conflictItemPath = props.conflictItemPath
@@ -1803,7 +1804,7 @@ window.__ModuleLoader__.load({
                 !props.conflictItemPath
                   ? h('label', { style: { display: 'flex', gap: '6px', alignItems: 'center', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
                     h('input', { type: 'checkbox', checked: writeRepo, onChange: (e) => setWriteRepo(e.target.checked) }),
-                    M('同时更新本机仓库工作区的提示词文件（转回占位符；不自动推送到云端；外平台来源改写到共享根）', 'Also update the local repo working copy (tokenized back; never auto-pushed; foreign lane sources write to shared root)'))
+                    M('同时更新本机仓库工作区的共享根提示词 prompt/AGENTS.md（转回占位符；不自动推送到云端；不改写平台分区文件）', 'Also update shared root prompt/AGENTS.md in the local repo working copy (tokenized back; never auto-pushed; lane files are left untouched)'))
                   : h('div', { style: S.footnote },
                     M('确认后写入冲突清单的「合并」选项，下次点「立即拉取」时由同步脚本落地（不会自动推送）。', 'Confirm marks this item as Merge; it is applied by the next Pull (never auto-pushed).')),
                 h('div', null,

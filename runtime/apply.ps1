@@ -1143,6 +1143,26 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
         $PromptStagedOnly = $true
         Warn ("外平台提示（prompt\{0}\AGENTS.md）已翻译并暂存到 {1}，本机手写 AGENTS.md 未覆盖；两份提示尚未合并，可在面板「提示词合并」中预览合并" -f $foreignPromptLane, $stagePrompt)
       }
+    } elseif ($promptMode -eq 'shared' -and $foreignPlatform -and $f -eq 'AGENTS.md') {
+      # 共享根提示来自另一套系统（契约 os/platformFamily 非 Windows）：按 README 与 Node 侧共享规则翻译路径后应用并留档（原文件已在步骤 1 备份）。
+      $dstPrompt = Join-Path $DshHome $f
+      $beforePrompt = ''
+      if (Test-Path -LiteralPath $dstPrompt) { try { $beforePrompt = Read-TextPreserveBom $dstPrompt } catch { $beforePrompt = '' } }
+      $bodyPrompt = [regex]::Replace($expandedPrompt, '^<!-- 本文件由 dsh-profile-config-sync 从另一套系统的仓库移植：[^\n]*-->\r?\n', '')
+      $script:transHits = 0
+      $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $script:transHits += 1; return ([string]$HOME).Replace('\', '/') }
+      $translated = [regex]::Replace($bodyPrompt, '/Users/[^/\s"''`，。；）)】]+', $evaluator)
+      $portedPrompt = "<!-- 本文件由 dsh-profile-config-sync 从另一套系统的仓库移植：路径已按本机实际情况改写 -->`n" + $translated
+      $stageDir = Join-Path $DshHome 'prompt-from-cloud'
+      New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+      $stagePrompt = Join-Path $stageDir 'AGENTS.md'
+      Write-TextPreserveBom $stagePrompt $portedPrompt
+      if ($beforePrompt -eq $portedPrompt -or $beforePrompt -eq ([string][char]0xFEFF + $portedPrompt)) {
+        Say "  =  $f（跨平台提示已翻译，内容一致未重复写入）"
+      } else {
+        Write-TextPreserveBom $dstPrompt $portedPrompt
+        Ok "已按本机路径翻译并应用共享根提示（改写 $($script:transHits) 处 /Users 家目录前缀，原文件已备份到 $BackupDir，翻译稿留档 $stagePrompt；如需保留本机专属段落可在面板「AGENTS.md 提示词合并」预览合并）"
+      }
     } else {
       $dstPrompt = Join-Path $DshHome $f
       $beforePrompt = ''
