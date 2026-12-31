@@ -5610,5 +5610,145 @@ Write-Output ("HITS=" + $script:transHits)`
   }
 }
 
+// ── issue #40：pull 机器段合并保留本机独有 - insert: 子项（MCP 定义等）+ 非 insert 移除清单显式提示 ──
+{
+  const st40 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss40-'))
+  try {
+    const eng40 = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+    const repoPatch40 = "# cloud patch\n- insert:\n    - id: mcp-shared-overlap\n      name: mcp-overlap-pkg\n      config:\n        mode: CLOUD_OVERLAP\n    - id: mcp-cloud-only\n      name: mcp-cloud-only-pkg\n      config:\n        endpoint: CLOUD_ONLY_TOKEN\n- id: common-machine\n  name: some-machine-pkg\n  config:\n    from: CLOUD_MACHINE"
+    const localPatch40 = "# local patch preamble\n- insert:\n    - id: mcp-local-one\n      name: mcp-local-one-pkg\n      config:\n        secretNote: LOCAL_MCP_ONE_MARKER\n        nestedList:\n          - id: inner-nested-row\n            value: INNER_NESTED_KEEP\n    - id: mcp-shared-overlap\n      name: mcp-overlap-pkg\n      config:\n        mode: LOCAL_OVERLAP_SHOULD_NOT_WIN\n- insert:\n    - id: mcp-local-two\n      name: mcp-local-two-pkg\n      config:\n        note: LOCAL_MCP_TWO_MARKER\n- id: local-only-custom\n  name: local-only-custom-pkg\n  config:\n    localOnly: LOCAL_OVERRIDE_ONLY_MARKER\n- id: common-machine\n  name: some-machine-pkg\n  config:\n    from: OLD_LOCAL_MACHINE"
+    const sharedModels40 = "- id: llm-pi-ai\n  name: llm-pi-pkg\n  config:\n    tag: SHARED_MODEL_CLOUD\n- id: agent-default-model\n  name: adm-pkg\n  config:\n    default: SHARED_MODEL_CLOUD\n"
+
+    const m1 = eng40.mergeMachinePatchForApply({ repoPatch: repoPatch40, localPatch: localPatch40, sharedModels: sharedModels40 })
+    const cntOverlap = (m1.text.match(/- id: mcp-shared-overlap/g) || []).length
+    check('issue #40 纯函数：保留本机独有 insert 子项且按 id 去重，云端重叠 id 用云端版，嵌套 config 不切碎',
+      m1.keptInsertCount === 2 && m1.keptInsertIds.includes('mcp-local-one') && m1.keptInsertIds.includes('mcp-local-two')
+      && m1.text.includes('LOCAL_MCP_ONE_MARKER') && m1.text.includes('LOCAL_MCP_TWO_MARKER')
+      && m1.text.includes('INNER_NESTED_KEEP') && m1.text.includes('inner-nested-row')
+      && m1.text.includes('mcp-cloud-only') && cntOverlap === 1
+      && m1.text.includes('CLOUD_OVERLAP') && !m1.text.includes('LOCAL_OVERLAP_SHOULD_NOT_WIN'),
+      `kept=${m1.keptInsertCount} ids=${m1.keptInsertIds.join(',')}`)
+    check('issue #40 纯函数：共享模型仍整份覆盖、普通非 insert 机器项跟云端且本机独有 id 列入 removedLocalIds',
+      m1.text.includes('SHARED_MODEL_CLOUD') && !m1.text.includes('OLD_LOCAL_MODEL')
+      && m1.text.includes('CLOUD_MACHINE') && !m1.text.includes('OLD_LOCAL_MACHINE')
+      && !m1.text.includes('LOCAL_OVERRIDE_ONLY_MARKER') && !m1.text.includes('local-only-custom-pkg')
+      && m1.removedLocalIds.includes('local-only-custom') && !m1.removedLocalIds.includes('common-machine'),
+      JSON.stringify(m1.removedLocalIds))
+
+    const m2 = eng40.mergeMachinePatchForApply({ repoPatch: repoPatch40, localPatch: m1.text, sharedModels: sharedModels40 })
+    const m3 = eng40.mergeMachinePatchForApply({ repoPatch: repoPatch40, localPatch: m2.text, sharedModels: sharedModels40 })
+    check('issue #40 连续多轮合并不重复追加、不漂移（字节级幂等）',
+      m2.text === m1.text && m3.text === m2.text && m2.removedLocalIds.length === 0, 'not idempotent')
+
+    const pwsh40 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh40 && (process.platform === 'win32' || existsSync(pwsh40))) {
+      const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+      const psInRepo = join(st40, 'ps-in-repo.txt')
+      const psInLocal = join(st40, 'ps-in-local.txt')
+      const psInShared = join(st40, 'ps-in-shared.txt')
+      writeFileSync(psInRepo, repoPatch40, 'utf8')
+      writeFileSync(psInLocal, localPatch40, 'utf8')
+      writeFileSync(psInShared, sharedModels40, 'utf8')
+      const outTextFile = join(st40, 'ps-out.txt').replace(/'/g, "''")
+      const outMetaFile = join(st40, 'ps-meta.json').replace(/'/g, "''")
+      const cmdParity = [
+        `. '${commonPath}'`,
+        `$rp = [IO.File]::ReadAllText('${psInRepo.replace(/'/g, "''")}')`,
+        `$lp = [IO.File]::ReadAllText('${psInLocal.replace(/'/g, "''")}')`,
+        `$sm = [IO.File]::ReadAllText('${psInShared.replace(/'/g, "''")}')`,
+        `$m = Merge-MachinePatchForApply -repoPatch $rp -localPatch $lp -sharedModels $sm`,
+        `[IO.File]::WriteAllText('${outTextFile}', ([string]$m.Text).Replace("` + "`" + `r` + "`" + `n", "` + "`" + `n"), (New-Object Text.UTF8Encoding($false)))`,
+        `$meta = [ordered]@{ keptCount = [int]$m.KeptInsertCount; keptIds = @($m.KeptInsertIds); removed = @($m.RemovedLocalIds) }`,
+        `[IO.File]::WriteAllText('${outMetaFile}', ($meta | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))`,
+        `'PS_PARITY_OK'`,
+      ].join('\n')
+      const rPar = spawnSync(pwsh40, ['-NoProfile', '-Command', cmdParity], { encoding: 'utf8', timeout: 30000 })
+      const psText = existsSync(join(st40, 'ps-out.txt')) ? readFileSync(join(st40, 'ps-out.txt'), 'utf8') : ''
+      const psMeta = existsSync(join(st40, 'ps-meta.json')) ? JSON.parse(readFileSync(join(st40, 'ps-meta.json'), 'utf8')) : {}
+      check('issue #40 Node 与 PowerShell 合并输出文本字节一致且保留/移除清单一致',
+        rPar.status === 0 && psText === m1.text && psMeta.keptCount === m1.keptInsertCount
+        && JSON.stringify(psMeta.keptIds) === JSON.stringify(m1.keptInsertIds)
+        && JSON.stringify(psMeta.removed) === JSON.stringify(m1.removedLocalIds),
+        `rc=${rPar.status} sameText=${psText === m1.text} psMeta=${JSON.stringify(psMeta)} err=${String(rPar.stderr).slice(-300)}`)
+
+      const fakeApp = join(st40, 'FakeApp')
+      mkdirSync(join(fakeApp, 'resources', 'app'), { recursive: true })
+      mkdirSync(join(fakeApp, 'Contents', 'Resources', 'app'), { recursive: true })
+      writeFileSync(join(fakeApp, 'resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue40' }))
+      writeFileSync(join(fakeApp, 'Contents', 'Resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue40' }))
+
+      const PD = ['pro', 'files'].join('')
+      const nHome = join(st40, 'node-home'), nProf = join(nHome, PD, 'desktop'), nRepo = join(st40, 'node-repo')
+      mkdirSync(nProf, { recursive: true })
+      writeFileSync(join(nProf, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(nProf, 'cordis.patch.yml'), localPatch40, 'utf8')
+      mkdirSync(join(nRepo, 'profile'), { recursive: true })
+      writeFileSync(join(nRepo, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(nRepo, 'profile', 'host-contract.json'), JSON.stringify({
+        appVersion: '9.9.9-issue40', electronVersion: '44.0.0', platforms: [process.platform],
+        os: process.platform, platformFamily: process.platform === 'win32' ? 'windows' : 'posix', arch: process.arch,
+      }))
+      writeFileSync(join(nRepo, 'profile', 'cordis.patch.yml'), repoPatch40, 'utf8')
+      writeFileSync(join(nRepo, 'profile', 'models.yml'), sharedModels40, 'utf8')
+      const nr1 = eng40.apply({ repoRoot: nRepo, dshHome: nHome, appRoot: fakeApp, workspaceHome: join(st40, 'ws') })
+      const live1 = readFileSync(join(nProf, 'cordis.patch.yml'), 'utf8')
+      check('issue #40 Node apply 普通分支：本机独有 insert MCP 全部保留、云端 insert 合并、非 insert 移除列入清单且已备份',
+        nr1.ok === true && live1.includes('LOCAL_MCP_ONE_MARKER') && live1.includes('LOCAL_MCP_TWO_MARKER')
+        && live1.includes('CLOUD_ONLY_TOKEN') && live1.includes('SHARED_MODEL_CLOUD')
+        && !live1.includes('LOCAL_OVERRIDE_ONLY_MARKER')
+        && nr1.written.some((x) => x.includes('模型段按共享区覆盖') && x.includes('insert'))
+        && nr1.skipped.some((x) => x.includes('local-only-custom'))
+        && (() => {
+          const bkRoot = join(nHome, 'backups')
+          if (!existsSync(bkRoot)) return false
+          const walkB = (d) => readdirSync(d, { withFileTypes: true }).some((e) => {
+            const p = join(d, e.name)
+            return e.isDirectory() ? walkB(p) : (e.name === 'cordis.patch.yml' && readFileSync(p, 'utf8').includes('LOCAL_OVERRIDE_ONLY_MARKER'))
+          })
+          return walkB(bkRoot)
+        })(),
+        `written=${JSON.stringify(nr1.written)} skipped=${JSON.stringify(nr1.skipped)} errors=${JSON.stringify(nr1.errors)}`)
+      eng40.apply({ repoRoot: nRepo, dshHome: nHome, appRoot: fakeApp, workspaceHome: join(st40, 'ws') })
+      const live2 = readFileSync(join(nProf, 'cordis.patch.yml'), 'utf8')
+      check('issue #40 Node apply 连续两次运行本机 patch 字节不变（幂等）', live2 === live1)
+
+      const psHome = join(st40, 'ps-home'), psProf = join(psHome, PD, 'desktop'), psRepo = join(st40, 'ps-repo')
+      mkdirSync(psProf, { recursive: true })
+      writeFileSync(join(psProf, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(psProf, 'cordis.patch.yml'), localPatch40, 'utf8')
+      mkdirSync(join(psRepo, 'profile'), { recursive: true })
+      writeFileSync(join(psRepo, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(psRepo, 'profile', 'host-contract.json'), JSON.stringify({
+        appVersion: '9.9.9-issue40', electronVersion: '44.0.0', platforms: ['win32'],
+        os: 'win32', platformFamily: 'windows', arch: 'x64',
+      }))
+      writeFileSync(join(psRepo, 'profile', 'cordis.patch.yml'), repoPatch40, 'utf8')
+      writeFileSync(join(psRepo, 'profile', 'models.yml'), sharedModels40, 'utf8')
+      writeFileSync(join(psHome, 'config-sync-scope.json'), JSON.stringify({ groups: { 'local-plugins': { enabled: false } } }), 'utf8')
+      const appPs = join(TEST_RUNTIME_ROOT, 'runtime', 'apply.ps1')
+      const argsPs = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', appPs, '-RepoRoot', psRepo, '-DshHome', psHome, '-ProfileName', 'desktop', '-AppRoot', fakeApp, '-WorkspaceHome', join(st40, 'ps-ws'), '-SkipInstall', '-Force']
+      const psEnv = { ...process.env, USERPROFILE: psHome, HOME: psHome }
+      const rPs1 = spawnSync(pwsh40, argsPs, { env: psEnv, encoding: 'utf8', timeout: 90000 })
+      const allOutPs = String(rPs1.stdout || '') + '\n' + String(rPs1.stderr || '')
+      const psLive1 = readFileSync(join(psProf, 'cordis.patch.yml'), 'utf8')
+      check('issue #40 真实 pwsh apply.ps1 普通分支：本机独有 insert 保留、日志写明保留数并显式 Warn 被替换的非 insert id',
+        rPs1.status === 0
+        && psLive1.includes('LOCAL_MCP_ONE_MARKER') && psLive1.includes('LOCAL_MCP_TWO_MARKER')
+        && psLive1.includes('CLOUD_ONLY_TOKEN') && psLive1.includes('SHARED_MODEL_CLOUD')
+        && !psLive1.includes('LOCAL_OVERRIDE_ONLY_MARKER')
+        && allOutPs.includes('模型段按共享区覆盖') && allOutPs.includes('本机独有 insert 子项保留')
+        && allOutPs.includes('local-only-custom'),
+        `rc=${rPs1.status} tail=${allOutPs.slice(-800)}`)
+      spawnSync(pwsh40, argsPs, { env: psEnv, encoding: 'utf8', timeout: 90000 })
+      const psLive2 = readFileSync(join(psProf, 'cordis.patch.yml'), 'utf8')
+      check('issue #40 真实 pwsh apply.ps1 连续两次运行本机 patch 字节不变（幂等）', psLive2 === psLive1)
+    }
+  } finally {
+    rmSync(st40, { recursive: true, force: true })
+  }
+}
+
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)

@@ -966,13 +966,23 @@ if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)
   $sharedRaw = ''
   if (Test-Path -LiteralPath $sharedRepo) { $sharedRaw = Expand-AllTokens (Read-TextPreserveBom $sharedRepo) $appRootFwd }
   if (-not $sharedRaw.Trim()) { $sharedRaw = Get-SharedPatchText $part.Shared }
-  $merged = Join-PatchText $part.Preamble $part.Machine $sharedRaw
+  $localPatchBefore = if (Test-Path -LiteralPath $patchDst) { Read-TextPreserveBom $patchDst } else { '' }
+  $pm = Merge-MachinePatchForApply -repoPatch $machineRaw -localPatch $localPatchBefore -sharedModels $sharedRaw
+  $merged = ([string]$pm.Text) -replace "`r`n", "`n"
   if ((@(Get-MissingTokens $merged)).Count -gt 0) {
     $PatchOrLockSkipped = $true
     Warn "跳过 cordis.patch.yml 写入：展开后仍有未确认的占位符，保留本机补丁"
   } else {
     if ($merged -ne (Read-TextPreserveBom $patchDst)) { Write-TextPreserveBom $patchDst $merged }
-    Ok "已写入 cordis.patch.yml（模型段按共享区覆盖）"
+    Ok ("已写入 cordis.patch.yml（模型段按共享区覆盖；本机独有 insert 子项保留 {0} 项）" -f [int]$pm.KeptInsertCount)
+    if ([int]$pm.KeptInsertCount -gt 0) {
+      $kidShow = (@(@($pm.KeptInsertIds) | Select-Object -First 12) -join '、')
+      Ok ("已保留本机独有 insert 子项 {0} 项（按 id 判重未丢）：{1}" -f [int]$pm.KeptInsertCount, $kidShow)
+    }
+    if (@($pm.RemovedLocalIds).Count -gt 0) {
+      $ridShow = (@(@($pm.RemovedLocalIds) | Select-Object -First 20) -join '、')
+      Warn ("cordis.patch.yml 有 {0} 个本机独有非 insert 条目本次未保留（覆盖前已备份到本地 backups；如需保留请先推送再拉取）：{1}" -f @($pm.RemovedLocalIds).Count, $ridShow)
+    }
   }
 }
 foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {

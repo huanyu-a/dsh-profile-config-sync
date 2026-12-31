@@ -1766,17 +1766,23 @@ function Split-PatchEntries([string]$Text) {
   $preamble = New-Object Collections.Generic.List[string]
   $entries = New-Object Collections.Generic.List[object]
   $curId = $null
+  $curKind = $null
+  $hasCur = $false
   $cur = New-Object Collections.Generic.List[string]
   foreach ($line in $lines) {
-    if ($line -match '^- id:\s*(.+?)\s*$') {
-      if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
-      $curId = $Matches[1]
+    if ($line -match '^-\s') {
+      if ($hasCur) { $entries.Add(@{ Id = $curId; Kind = $curKind; Text = (($cur -join "`n") -replace '\s+$', '') }) }
+      $mId = [regex]::Match($line, '^- id:\s*(.+?)\s*$')
+      if ($mId.Success) { $curId = $mId.Groups[1].Value; $curKind = 'row' }
+      elseif ($line -match '^-\s*insert\s*:') { $curId = ''; $curKind = 'insert' }
+      else { $curId = ''; $curKind = 'other' }
+      $hasCur = $true
       $cur = New-Object Collections.Generic.List[string]
       $cur.Add($line)
-    } elseif ($null -ne $curId) { $cur.Add($line) }
+    } elseif ($hasCur) { $cur.Add($line) }
     else { $preamble.Add($line) }
   }
-  if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
+  if ($hasCur) { $entries.Add(@{ Id = $curId; Kind = $curKind; Text = (($cur -join "`n") -replace '\s+$', '') }) }
   return @{ Preamble = ($preamble -join "`n"); Entries = $entries }
 }
 
@@ -2029,4 +2035,114 @@ function Get-PromptOverwrittenSections([string]$repoText, [string]$localText, [s
     if ($rn -ne $ln) { $list.Add($k) }
   }
   return @{ Items = $list }
+}
+
+# 解析顶层 - insert: 块的直接子条目（按最小缩进识别直接行，更深缩进的 config 列表不切开）。与 JS parseInsertBlockRows 对齐。
+function Read-InsertBlockRows([string]$BlockText) {
+  $lines = ($BlockText -replace "`r`n", "`n") -split "`n"
+  $minIndent = 999999
+  foreach ($l in $lines) {
+    $m = [regex]::Match($l, '^(\s+)-\s+')
+    if ($m.Success -and $m.Groups[1].Value.Length -lt $minIndent) { $minIndent = $m.Groups[1].Value.Length }
+  }
+  if ($minIndent -eq 999999) {
+    return @{ HeaderText = ($BlockText -replace '\s+$', ''); Rows = [object[]]@() }
+  }
+  $headerLines = New-Object System.Collections.ArrayList
+  $rowsLines = New-Object System.Collections.ArrayList
+  $cur = $null
+  $seenRow = $false
+  foreach ($l in $lines) {
+    $m = [regex]::Match($l, '^(\s*)-\s+')
+    if ($m.Success -and $m.Groups[1].Value.Length -eq $minIndent) {
+      $seenRow = $true
+      $cur = New-Object System.Collections.ArrayList
+      [void]$cur.Add($l)
+      [void]$rowsLines.Add($cur)
+    } elseif (-not $seenRow) {
+      [void]$headerLines.Add($l)
+    } elseif ($null -ne $cur) {
+      [void]$cur.Add($l)
+    }
+  }
+  $idPattern = '^\s{' + ($minIndent + 2) + '}id:\s*(.+?)\s*$'
+  $rows = New-Object System.Collections.ArrayList
+  foreach ($ls in $rowsLines) {
+    $arr = @($ls)
+    $t = (($arr -join "`n") -replace '\s+$', '')
+    $id = ''
+    $m0 = [regex]::Match([string]$arr[0], '^\s*-\s*id:\s*(.+?)\s*$')
+    if ($m0.Success) { $id = $m0.Groups[1].Value }
+    else {
+      for ($k = 1; $k -lt $arr.Count; $k++) {
+        $ms = [regex]::Match([string]$arr[$k], $idPattern)
+        if ($ms.Success) { $id = $ms.Groups[1].Value; break }
+      }
+    }
+    $key = if ($id) { "id:$id" } else { 'txt:' + (($t -replace '\s+', ' ').Trim()) }
+    [void]$rows.Add(@{ Id = $id; Text = $t; Key = $key })
+  }
+  $headerText = (($headerLines -join "`n") -replace '\s+$', '')
+  return @{ HeaderText = $headerText; Rows = $rows.ToArray() }
+}
+
+# 普通 apply 分支机器段合并：与 Node mergeMachinePatchForApply 语义与输出逐字节一致（selftest 有跨引擎字节比对）。
+function Merge-MachinePatchForApply([string]$repoPatch, [string]$localPatch, [string]$sharedModels) {
+  $rp = Get-PatchPartition $repoPatch
+  $lp = Get-PatchPartition $localPatch
+  $sh = if ($sharedModels -and $sharedModels.Trim()) { $sharedModels } else { Get-SharedPatchText $rp.Shared }
+  $repoInsertKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($b in $rp.Machine) {
+    if ($b.Kind -eq 'insert') {
+      foreach ($r in @((Read-InsertBlockRows $b.Text).Rows)) { [void]$repoInsertKeys.Add([string]$r.Key) }
+    }
+  }
+  $repoBlockNorms = New-Object 'System.Collections.Generic.HashSet[string]'
+  $repoMachineIds = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($b in $rp.Machine) {
+    [void]$repoBlockNorms.Add((([string]$b.Text) -replace '\s+', ' ').Trim())
+    if ($b.Id) { [void]$repoMachineIds.Add([string]$b.Id) }
+  }
+
+  $mergedMachine = New-Object System.Collections.ArrayList
+  foreach ($b in $rp.Machine) { [void]$mergedMachine.Add(@{ Id = $b.Id; Text = $b.Text }) }
+  $seenKeptKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+  $keptIds = New-Object System.Collections.ArrayList
+  $keptCount = 0
+  $remIds = New-Object System.Collections.ArrayList
+  $seenRem = New-Object 'System.Collections.Generic.HashSet[string]'
+
+  foreach ($lb in $lp.Machine) {
+    if ($lb.Kind -eq 'insert') {
+      $p = Read-InsertBlockRows $lb.Text
+      if (@($p.Rows).Count -eq 0) {
+        $normB = (([string]$lb.Text) -replace '\s+', ' ').Trim()
+        if (-not $repoBlockNorms.Contains($normB)) { [void]$mergedMachine.Add(@{ Id = ''; Text = $lb.Text }) }
+        continue
+      }
+      $keepTexts = New-Object System.Collections.ArrayList
+      $keepIdsRow = New-Object System.Collections.ArrayList
+      foreach ($r in @($p.Rows)) {
+        $rk = [string]$r.Key
+        if ($repoInsertKeys.Contains($rk) -or $seenKeptKeys.Contains($rk)) { continue }
+        [void]$seenKeptKeys.Add($rk)
+        [void]$keepTexts.Add([string]$r.Text)
+        if ($r.Id) { [void]$keepIdsRow.Add([string]$r.Id) }
+      }
+      if ($keepTexts.Count -gt 0) {
+        $body = ($keepTexts -join "`n")
+        $text = if ($p.HeaderText) { ([string]$p.HeaderText) + "`n" + $body } else { $body }
+        [void]$mergedMachine.Add(@{ Id = ''; Text = $text })
+        $keptCount += $keepTexts.Count
+        foreach ($idv in $keepIdsRow) { [void]$keptIds.Add($idv) }
+      }
+    } else {
+      if ($lb.Id -and -not $repoMachineIds.Contains([string]$lb.Id)) {
+        $lid = [string]$lb.Id
+        if (-not $seenRem.Contains($lid)) { [void]$seenRem.Add($lid); [void]$remIds.Add($lid) }
+      }
+    }
+  }
+  $text = (Join-PatchText ([string]$rp.Preamble) $mergedMachine $sh) -replace "`r`n", "`n"
+  return @{ Text = $text; KeptInsertCount = $keptCount; KeptInsertIds = $keptIds.ToArray(); RemovedLocalIds = $remIds.ToArray() }
 }

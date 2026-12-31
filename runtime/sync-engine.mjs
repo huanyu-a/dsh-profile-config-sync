@@ -873,14 +873,18 @@ export function splitPatchEntries(text) {
   const entries = []
   let cur = null
   for (const line of lines) {
-    const m = /^- id:\s*(.+?)\s*$/.exec(line)
-    if (m) {
-      if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
-      cur = { id: m[1], lines: [line] }
+    // 顶层列表项（列首 "- "）都是独立 patch 块：既包括 - id: 覆盖项，也包括 - insert: 追加块。
+    // 缩进的子行（如 insert 下 4 空格的 - id:、config 下更深缩进的 - id:）绝不作边界。
+    if (/^-\s/.test(line)) {
+      if (cur) entries.push({ id: cur.id, kind: cur.kind, text: cur.lines.join('\n').replace(/\s+$/, '') })
+      const m = /^- id:\s*(.+?)\s*$/.exec(line)
+      const id = m ? m[1] : ''
+      const kind = id ? 'row' : (/^-\s*insert\s*:/.test(line) ? 'insert' : 'other')
+      cur = { id, kind, lines: [line] }
     } else if (cur) cur.lines.push(line)
     else preamble.push(line)
   }
-  if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
+  if (cur) entries.push({ id: cur.id, kind: cur.kind, text: cur.lines.join('\n').replace(/\s+$/, '') })
   return { preamble: preamble.join('\n'), entries }
 }
 
@@ -904,6 +908,106 @@ export function composePatch(preamble, machineEntries, sharedText) {
 }
 
 /**
+ * 解析一个顶层 `- insert:` 块的直接子条目（按最小缩进识别直接行，更深缩进的 config 列表不被切开）。
+ */
+export function parseInsertBlockRows(blockText) {
+  const lines = String(blockText || '').replace(/\r\n/g, '\n').split('\n')
+  let minIndent = Infinity
+  for (const l of lines) {
+    const m = /^(\s+)-\s+/.exec(l)
+    if (m) minIndent = Math.min(minIndent, m[1].length)
+  }
+  if (!Number.isFinite(minIndent)) return { headerText: String(blockText || '').replace(/\s+$/, ''), rows: [] }
+  const header = []
+  const rowsLines = []
+  let cur = null
+  let seenRow = false
+  for (const l of lines) {
+    const m = /^(\s*)-\s+/.exec(l)
+    if (m && m[1].length === minIndent) {
+      seenRow = true
+      cur = [l]
+      rowsLines.push(cur)
+    } else if (!seenRow) header.push(l)
+    else if (cur) cur.push(l)
+  }
+  const idRe = new RegExp('^ {' + (minIndent + 2) + '}id:\\s*(.+?)\\s*$')
+  const rows = []
+  for (const ls of rowsLines) {
+    const text = ls.join('\n').replace(/\s+$/, '')
+    let id = ''
+    const m0 = /^\s*-\s*id:\s*(.+?)\s*$/.exec(ls[0] || '')
+    if (m0) id = m0[1]
+    else {
+      for (const sub of ls.slice(1)) {
+        const ms = idRe.exec(sub)
+        if (ms) { id = ms[1]; break }
+      }
+    }
+    const key = id ? `id:${id}` : `txt:${text.replace(/\s+/g, ' ').trim()}`
+    rows.push({ id, text, key })
+  }
+  return { headerText: header.join('\n').replace(/\s+$/, ''), rows }
+}
+
+/**
+ * 普通 apply 分支的机器段合并（issue #40）：
+ * - 共享模型段照旧整份覆盖本机模型段（不做并集）；
+ * - 普通 `- id:` 机器覆盖项仍以仓库为准，但会被替换掉的**本机独有非 insert 条目**以 id 清单返回显式告警；
+ * - **纯增量 `- insert:` 块里的本机独有子条目（如 MCP 定义）按子条目 id 默认保留不丢**（去重且幂等）。
+ */
+export function mergeMachinePatchForApply({ repoPatch = '', localPatch = '', sharedModels = '' } = {}) {
+  const rp = partitionPatch(repoPatch)
+  const lp = partitionPatch(localPatch)
+  const sharedText = String(sharedModels || '').trim() ? String(sharedModels) : rp.shared.map((e) => e.text).join('\n\n')
+  const repoInsertKeys = new Set()
+  for (const b of rp.machine) {
+    if (b.kind === 'insert') for (const r of parseInsertBlockRows(b.text).rows) repoInsertKeys.add(r.key)
+  }
+  const repoBlockNorms = new Set(rp.machine.map((b) => String(b.text || '').replace(/\s+/g, ' ').trim()))
+  const repoMachineIds = new Set(rp.machine.filter((b) => b.id).map((b) => b.id))
+
+  const mergedMachine = rp.machine.map((b) => ({ id: b.id, kind: b.kind, text: b.text }))
+  const seenKeptKeys = new Set()
+  const keptInsertIds = []
+  let keptInsertCount = 0
+  const removedLocalIds = []
+  const seenRemovedIds = new Set()
+
+  for (const lb of lp.machine) {
+    if (lb.kind === 'insert') {
+      const p = parseInsertBlockRows(lb.text)
+      if (p.rows.length === 0) {
+        if (!repoBlockNorms.has(String(lb.text || '').replace(/\s+/g, ' ').trim())) {
+          mergedMachine.push({ id: '', kind: 'insert', text: lb.text })
+        }
+        continue
+      }
+      const keepRows = []
+      for (const r of p.rows) {
+        if (repoInsertKeys.has(r.key) || seenKeptKeys.has(r.key)) continue
+        seenKeptKeys.add(r.key)
+        keepRows.push(r)
+      }
+      if (keepRows.length) {
+        const body = keepRows.map((r) => r.text).join('\n')
+        const text = (p.headerText ? p.headerText + '\n' : '') + body
+        mergedMachine.push({ id: '', kind: 'insert', text })
+        keptInsertCount += keepRows.length
+        for (const r of keepRows) if (r.id) keptInsertIds.push(r.id)
+      }
+    } else if (lb.id && !repoMachineIds.has(lb.id)) {
+      if (!seenRemovedIds.has(lb.id)) {
+        seenRemovedIds.add(lb.id)
+        removedLocalIds.push(lb.id)
+      }
+    }
+  }
+  const text = composePatch(rp.preamble || lp.preamble, mergedMachine, sharedText).replace(/\r\n/g, '\n')
+  return { text, keptInsertCount, keptInsertIds, removedLocalIds }
+}
+
+/**
  * 跨平台拉取时合并 cordis.patch.yml：
  * - 以本机现有条目为底（保留本机独有的条目、无法移植的条目保留本机版本）；
  * - 另一套系统那份能通过路径翻译、且本机确实有对应内置/已安装插件的条目覆盖进来；
@@ -914,11 +1018,27 @@ export function mergeForeignPatch({ localPatch = '', foreignPatch = '', sharedMo
   const localParts = partitionPatch(localPatch)
   const foreignParts = partitionPatch(foreignPatch)
   const depsSet = new Set((depNames || []).map(String))
-  const localIds = new Set(localParts.machine.map((e) => e.id))
+  const localIds = new Set(localParts.machine.filter((e) => e.id).map((e) => e.id))
   const replaced = new Map()
   const appended = []
   const skippedEntries = []
+  const localInsertKeys = new Set()
+  for (const lb of localParts.machine) {
+    if (lb.kind === 'insert') for (const r of parseInsertBlockRows(lb.text).rows) localInsertKeys.add(r.key)
+  }
   for (const e of foreignParts.machine) {
+    if (!e.id) {
+      if (e.kind !== 'insert') continue
+      const fp = parseInsertBlockRows(e.text)
+      const addRows = fp.rows.filter((r) => !localInsertKeys.has(r.key))
+      for (const r of addRows) localInsertKeys.add(r.key)
+      if (addRows.length) {
+        const hdr = fp.headerText
+        const body = addRows.map((r) => r.text).join('\n')
+        appended.push((hdr ? hdr + '\n' : '') + body)
+      }
+      continue
+    }
     const tr = translatePortableText(e.text, ctx)
     const tokenMiss = missingTokens(tr.text)
     if (tr.misses.length || tokenMiss.length) {
@@ -2100,25 +2220,34 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
           let machineRaw = ''
           if (isFile(machineSrc)) machineRaw = readFileSync(machineSrc, 'utf8')
           else { try { machineRaw = readFileSync(patchDst, 'utf8') } catch { machineRaw = '' } }
-          const parts = partitionPatch(expandTokenText(machineRaw, roots))
+          const repoExpanded = expandTokenText(machineRaw, roots).replace(/\r\n/g, '\n')
+          const parts = partitionPatch(repoExpanded)
           let sharedRaw = ''
           try { sharedRaw = expandTokenText(readFileSync(sharedPath, 'utf8'), roots) } catch { sharedRaw = '' }
           // 共享区没有时保留本机原有的模型条目，别把本机模型清空
           if (!sharedRaw.trim()) sharedRaw = parts.shared.map((e) => e.text).join('\n\n')
-          const merged = composePatch(parts.preamble, parts.machine, sharedRaw).replace(/\r\n/g, '\n')
           let before = ''
           try { before = readFileSync(patchDst, 'utf8') } catch { /* 新文件 */ }
+          const pm = mergeMachinePatchForApply({ repoPatch: repoExpanded, localPatch: before, sharedModels: sharedRaw })
+          const merged = pm.text
           const missPatchTokens = missingTokens(merged)
           if (missPatchTokens.length) {
             skipped.push(`profile/cordis.patch.yml: 待确认路径 ${missPatchTokens.join(', ')}（已保留本机补丁，未写入未展开占位符）`)
           } else if (before !== merged) {
-            if (dryRun) written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+            const keepNote = pm.keptInsertCount ? `；保留本机独有 insert 子项 ${pm.keptInsertCount} 项` : ''
+            if (dryRun) written.push(`profiles/desktop/cordis.patch.yml（模型段按共享区覆盖${keepNote}）`)
             else {
               backupBeforeWrite(SHARED_PATCH_REL, patchDst, local.dshHome, errors)
               mkdirSync(dirname(patchDst), { recursive: true })
               writeFileSync(patchDst, merged, 'utf8')
-              written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+              written.push(`profiles/desktop/cordis.patch.yml（模型段按共享区覆盖${keepNote}）`)
             }
+          }
+          if (!missPatchTokens.length && pm.keptInsertCount > 0) {
+            skippedByScope.push(`profile/cordis.patch.yml: 已保留本机独有 insert 子项 ${pm.keptInsertCount} 项（按 id 判重未丢）：${pm.keptInsertIds.slice(0, 12).join('、') || '见本机补丁'}`)
+          }
+          if (!missPatchTokens.length && pm.removedLocalIds.length) {
+            skipped.push(`profile/cordis.patch.yml: 机器段跟云端合并时，本机独有的 ${pm.removedLocalIds.length} 个非 insert 条目被云端替换未保留（覆盖前已备份；如需保留请先推送）：${pm.removedLocalIds.slice(0, 20).join('、')}`)
           }
         } catch (e) {
           errors.push(`profile/cordis.patch.yml: ${(e && e.message) || e}`)
