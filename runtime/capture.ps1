@@ -946,7 +946,7 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
         if (Test-Path -LiteralPath $laneRepoPrompt) {
           try {
             Remove-Item -LiteralPath $laneRepoPrompt -Force -ErrorAction Stop
-            Add-SyncDeleteCloudPrefix ("prompt/" + $ln + "/AGENTS.md")
+            $laneRelPosix = ("prompt/" + $ln + "/" + $f); $sharedRelPosix = ("prompt/" + $f); Add-SyncMigrationCleanup $DshHome $laneRelPosix @($sharedRelPosix) @($laneRelPosix) 'prompt-lane' $ln
             $changed.Add("prompt\" + $ln + "\AGENTS.md（旧平台分区已并入共享根并移除）") | Out-Null
           } catch { }
         }

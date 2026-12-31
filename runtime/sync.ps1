@@ -880,9 +880,10 @@ if ($Action -eq 'push') {
     Say "== 上传到 WebDAV =="
     $delQueue = Join-Path $DshHome 'config-sync-delete-cloud.json'
     if (Test-Path -LiteralPath $delQueue) {
+      # delete-paths 只清掉已删成功的前缀并把失败项写回队列（不再无条件清空，避免 403/500 永久丢待删记录）
       Invoke-WebdavAction 'delete-paths'
-      try { Remove-Item -LiteralPath $delQueue -Force } catch { }
     }
+    # upload 内先上传全部文件，随后由 processMigrationCleanup 回读验证目标 sha256 一致后再清理旧平台分区
     Invoke-WebdavAction 'upload'
     Ok "已通过 WebDAV 推送到云端"
     Write-SyncState 'push'
