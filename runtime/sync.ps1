@@ -511,6 +511,32 @@ function Add-GitExcludeEntry([string]$RelPath) {
   }
 }
 
+# 清除 .git/info/exclude 里已写入的执行体误排除规则（精确匹配整行 '/<rel>'，不动其他条目，统一无 BOM UTF-8）
+function Remove-GitExcludeEntries([string[]]$RelPaths) {
+  if (-not $RelPaths -or $RelPaths.Count -eq 0) { return }
+  $excludeFile = Join-Path $RepoRoot '.git\info\exclude'
+  if (-not (Test-Path -LiteralPath $excludeFile)) { return }
+  $bytes = [IO.File]::ReadAllBytes($excludeFile)
+  $cur = [Text.Encoding]::UTF8.GetString($bytes)
+  if ($cur.Length -gt 0 -and $cur[0] -eq [char]0xFEFF) { $cur = $cur.Substring(1) }
+  $want = @{}
+  foreach ($r in $RelPaths) {
+    $clean = ([string]$r).Replace('\', '/').TrimStart('/')
+    if ($clean) { $want['/' + $clean] = $true }
+  }
+  $keep = New-Object System.Collections.ArrayList
+  $changed = $false
+  foreach ($line in ($cur -split "`r?`n")) {
+    $norm = $line.Trim()
+    if ($want.ContainsKey($norm)) { $changed = $true; continue }
+    [void]$keep.Add($line)
+  }
+  if (-not $changed) { return }
+  while ($keep.Count -gt 0 -and [string]::IsNullOrWhiteSpace($keep[$keep.Count - 1])) { $keep.RemoveAt($keep.Count - 1) }
+  $textOut = if ($keep.Count -gt 0) { ($keep -join "`r`n") + "`r`n" } else { '' }
+  [IO.File]::WriteAllText($excludeFile, $textOut, (New-Object Text.UTF8Encoding($false)))
+}
+
 function Invoke-WebdavAction([string]$SubCmd) {
   $nodeExe = Get-NodeExeForWebdav
   if (-not $nodeExe) { Die "找不到 node.exe，无法执行 WebDAV 同步（请确认客户端完整或已安装 Node.js）。" }
@@ -677,23 +703,19 @@ function Get-RemoteFileCount([string]$RemoteUrl, [int]$Heads = -2) {
 function Initialize-RepoSkeleton {
   if (-not (Test-Path -LiteralPath $RepoRoot)) { New-Item -ItemType Directory -Path $RepoRoot -Force | Out-Null }
   $copied = 0
-  foreach ($n in @('apply.ps1', 'capture.ps1', 'sync.ps1', 'restore.ps1', 'post-exit.ps1', 'dsh-sync-common.ps1', 'webdav.mjs')) {
+  # 与 ensureRepoRunner 共用同一份执行体清单：包含 extra-rules.mjs 等全部 .mjs 依赖模块与 tools/ 工具，
+  # 保证全新空仓库由 Windows 首次初始化推送时，拉取端运行仓库内 sync-engine.mjs 不缺模块。
+  foreach ($n in (Get-SyncRepoRunnerFiles)) {
     $src = Join-Path $PSScriptRoot $n
     if (Test-Path -LiteralPath $src) {
-      Copy-Item -LiteralPath $src -Destination (Join-Path $RepoRoot $n) -Force
+      $dst = Join-Path $RepoRoot $n
+      $dstDir = Split-Path -Parent $dst
+      if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+      Copy-Item -LiteralPath $src -Destination $dst -Force
       $copied++
     }
   }
-  if ($copied -gt 0) { Ok "已写入仓库骨架：$copied 个执行体（apply / capture / sync / restore / post-exit / common / webdav）" }
-  # tools\fix-session-cwd.mjs 也随仓库同步（apply 在没有插件副本时会用它修会话工作目录），
-  # 初始化骨架漏掉它，配置仓库就永远缺这一份，自检的逐字节一致性断言也会一直红。
-  $toolSrc = Join-Path (Join-Path $PSScriptRoot 'tools') 'fix-session-cwd.mjs'
-  if (Test-Path -LiteralPath $toolSrc) {
-    $toolDst = Join-Path $RepoRoot 'tools'
-    if (-not (Test-Path -LiteralPath $toolDst)) { New-Item -ItemType Directory -Path $toolDst -Force | Out-Null }
-    Copy-Item -LiteralPath $toolSrc -Destination (Join-Path $toolDst 'fix-session-cwd.mjs') -Force
-    Ok "已写入仓库骨架：tools\fix-session-cwd.mjs"
-  }
+  if ($copied -gt 0) { Ok "已写入仓库骨架：$copied 个执行体模块（含 .mjs 依赖模块与 tools）" }
 
   $contractPath = Join-Path $RepoRoot 'profile\host-contract.json'
   if (-not (Test-Path -LiteralPath $contractPath)) {
@@ -840,10 +862,11 @@ if ($Action -eq 'push') {
     if ($LASTEXITCODE -eq 3) { Warn "另一个同步动作正在进行，本次推送跳过。"; exit 3 }
     if ($LASTEXITCODE -ne 0) { Die "capture.ps1 未正常结束，已停止（未上传）。" }
     # 上传前防泄漏门禁：清掉任何误落入仓库的本机私有凭据文件或含 GitHub 令牌的文件
-    $runtimeSelf = @('apply.ps1', 'capture.ps1', 'dsh-sync-common.ps1', 'post-exit.ps1', 'restore.ps1', 'sync.ps1', 'webdav.mjs', 'sync-engine.mjs')
+    $runtimeSelf = @(Get-SyncRepoRunnerFiles)
     Get-ChildItem -LiteralPath $RepoRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
       $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')
-      if (-not $rel -or $rel -like '.git\*' -or $rel -like '.git/*' -or ($runtimeSelf -contains $rel)) { return }
+      $relPosix = ([string]$rel).Replace('\', '/')
+      if (-not $rel -or $rel -like '.git\*' -or $rel -like '.git/*' -or ($runtimeSelf -contains $relPosix)) { return }
       if (Test-BlockedProfilePath $rel) {
         # 浏览器剖面 / 凭据库：与凭据不是一回事，措辞必须分开（否则用户会去查令牌）
         Warn ("安全拦截：发现浏览器剖面 / 凭据库文件（含登录态），已从仓库剔除（绝不上传）：$rel")
@@ -947,6 +970,8 @@ if ($Action -eq 'push') {
   Say ""
   Say "== 提交 =="
   Initialize-CommitIdentity
+  # 清理旧版误写进 .git/info/exclude 的执行体排除项（如 /extra-rules.mjs），让模块恢复可提交上传
+  try { Remove-GitExcludeEntries (Get-SyncRepoRunnerFiles) } catch { }
   & $git -C $RepoRoot add -A
   # 走 Read-GitLines：中文目录名若被 quotepath 转义成 "…\347\240\264…"，连引号一起拿进
   # Test-Path -LiteralPath 就是「路径中具有非法字符」，整次同步会在这里挂掉
@@ -954,7 +979,7 @@ if ($Action -eq 'push') {
 
   # ---------- 令牌 / 私密凭据防泄漏门禁（提交前） ----------
   if ($pending.Count -gt 0) {
-    $runtimeSelf = @('apply.ps1', 'capture.ps1', 'dsh-sync-common.ps1', 'post-exit.ps1', 'restore.ps1', 'sync.ps1', 'webdav.mjs', 'sync-engine.mjs')
+    $runtimeSelf = @(Get-SyncRepoRunnerFiles)
     $secretHits = @()
     foreach ($rel in $pending) {
       if ($runtimeSelf -contains ([string]$rel).Replace('\', '/')) { continue }
