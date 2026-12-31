@@ -32,6 +32,7 @@ import { buildContract, checkContract, contractText, profileSnapshot } from './c
 import { listMachines, localMachineInfo, writeMachineInfo } from './machines.mjs'
 import {
   downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, deletePrefixes,
+  addMigrationCleanup, processMigrationCleanup, writeCloudDeletePrefixes,
   PRIVATE_KEY_BODY_RE, SSH_KEY_NAME_RE,
 } from './webdav.mjs'
 import { applyConversations, captureConversations, conversationPendingRoots, resolveGuardScript } from './conversations.mjs'
@@ -1139,43 +1140,67 @@ function countFilesQuick(dir) {
  */
 function migrateLegacyLanes(repoRoot, dshHome, changed, skippedByScope, local, profileDir) {
   const removed = []
-  const cleanup = (rel) => {
+  const cleanup = (rel, opts = {}) => {
     const abs = join(repoRoot, fromRepoPath(rel))
     if (!existsSync(abs)) return
     try {
+      // 记录被迁移的精确文件清单与替换目标：推送只在上传并回读验证这些目标后删除这些精确文件，
+      // 并走独立迁移队列（不用 deleteCloud 用户队列，绝不在上传前删云端旧来源）。
+      let filesRel = [rel]
+      try { filesRel = walk(abs).map((f) => `${rel.replace(/\\/g, '/')}/${String(f.rel).replace(/\\/g, '/')}`) } catch { /* 单文件走默认 [rel] */ }
+      const st = statSync(abs)
+      if (st.isFile()) filesRel = [rel.replace(/\\/g, '/')]
       rmSync(abs, { recursive: true, force: true })
-      queueCloudDelete(dshHome, rel)
+      addMigrationCleanup(dshHome, {
+        rel: rel.replace(/\\/g, '/'),
+        kind: opts.kind || (filesRel.length > 1 ? 'dir' : 'file'),
+        lane: opts.lane || '',
+        targets: opts.targets || [],
+        files: filesRel,
+      })
       removed.push(rel)
     } catch { /* 删不掉的下次再迁移 */ }
   }
   try {
     // 只清理本平台旧分区：别的平台的新版分区可能是尚未拉取的最新数据，留给那台机器自己迁移。
     const ownLanes = LEGACY_LANES.includes(PLATFORM_LANE) ? [PLATFORM_LANE] : []
-    // 只有旧分区里的每个文件都能在本机当前配置（本次 capture 的来源）找到对应物时才删，
-    // 避免本地缺文件（如没有 cordis.patch.yml）时把云端旧分区里的唯一副本删掉。
-    const cleanupLaneDir = (laneRel, localHasFile) => {
+    const cleanupLaneDir = (laneRel, localHasFile, buildOpts) => {
       const abs = join(repoRoot, fromRepoPath(laneRel))
       if (!existsSync(abs)) return
       let files = []
       try { files = walk(abs) } catch { return }
       for (const f of files) if (!localHasFile(f.rel)) return
-      cleanup(laneRel)
+      cleanup(laneRel, buildOpts ? buildOpts(files) : {})
     }
     for (const lane of ownLanes) {
       if (existsSync(join(repoRoot, 'profile', 'package.json'))) {
         cleanupLaneDir(`profile/${lane}`, (rel) => rel === 'host-contract.json'
           ? isFile(join(repoRoot, 'profile', 'host-contract.json'))
-          : isFile(join(profileDir, fromRepoPath(rel))))
+          : isFile(join(profileDir, fromRepoPath(rel))),
+        (files) => ({
+          kind: 'dir',
+          targets: [...new Set(files.map((f) => `profile/${String(f.rel).replace(/\\/g, '/')}`))],
+        }))
       }
       if (existsSync(join(repoRoot, 'prompt', 'AGENTS.md'))) {
-        cleanupLaneDir(`prompt/${lane}`, (rel) => isFile(join(dshHome, fromRepoPath(rel))))
+        cleanupLaneDir(`prompt/${lane}`, (rel) => isFile(join(dshHome, fromRepoPath(rel))),
+        (files) => ({
+          kind: 'prompt-lane',
+          lane,
+          targets: [...new Set(files.map((f) => {
+            const base = String(f.rel).split(/[\\/]/).pop()
+            return `prompt/${base}`
+          }))],
+        }))
       }
     }
     for (const lane of ownLanes) {
       for (const id of LANED_SETTINGS) {
         const entry = SETTINGS_SOURCES.find((e) => e.id === id)
         const localSrc = entry ? settingsSourcePath(dshHome, profileDir, entry) : ''
-        if (localSrc && isFile(localSrc) && existsSync(join(repoRoot, 'settings', id))) cleanup(`settings/${lane}/${id}`)
+        if (localSrc && isFile(localSrc) && existsSync(join(repoRoot, 'settings', id))) {
+          cleanup(`settings/${lane}/${id}`, { kind: 'file', targets: [`settings/${id}`] })
+        }
       }
       try {
         const d = join(repoRoot, 'settings', lane)
@@ -1185,7 +1210,7 @@ function migrateLegacyLanes(repoRoot, dshHome, changed, skippedByScope, local, p
   } catch { /* 迁移失败不挡本次 capture */ }
   if (removed.length) {
     for (const rel of removed) changed.push(`${rel}（旧平台分区，已迁移到共享备份）`)
-    skippedByScope.push(`平台分区迁移：旧版分区已并入共享根布局并移除 ${removed.length} 项（${removed.slice(0, 3).join('、')}${removed.length > 3 ? ' 等' : ''}）；云端旧副本已入删除队列，下次推送清理`)
+    skippedByScope.push(`平台分区迁移：旧版分区已并入共享根布局并移除 ${removed.length} 项（${removed.slice(0, 3).join('、')}${removed.length > 3 ? ' 等' : ''}）；云端旧副本在推送上传并验证后清理`)
   }
 }
 
@@ -3386,14 +3411,15 @@ export async function runCli(argv) {
         console.log(pushed.err || pushed.out || '已推送')
       }
       if (useWebdav) {
-        // 「删除云端副本」队列必须在上传**之前**消费：先删掉被排除/关组的那些，
-        // 再传剩下的。顺序反了会把刚删的又传回去（PS 侧 sync.ps1 也是这个顺序）。
+        // 用户主动选择的「删除云端副本」队列保持在上传前消费（已删本地的排除文件不能被 upload 重新传回），
+        // 但只移除删除成功的前缀，失败项写回队列供下次重试。迁移清理不在此处，放到上传并验证之后。
         const delQ = readCloudDeleteQueue(dshHome)
         if (delQ.prefixes.length) {
           const del = await deletePrefixes(w, delQ.prefixes)
           console.log(`云端清理：按「删除云端副本」删除 ${del.deleted.length} 个文件（${delQ.prefixes.length} 条前缀）`)
           for (const e of del.errors) console.error(`  [!] ${e}`)
-          clearCloudDeleteQueue(dshHome)
+          writeCloudDeletePrefixes(dshHome, del.remaining || [])
+          if ((del.remaining || []).length) console.log(`  [!] 删除云端副本有 ${del.remaining.length} 条前缀未删成功，已保留队列待重试`)
         }
         const up = await uploadRepo(w, repoRoot)
         for (const e of up.errors) console.error(`  [!] ${e}`)
@@ -3405,6 +3431,12 @@ export async function runCli(argv) {
         for (const e of purge.errors) console.error(`  [!] ${e}`)
         if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
         for (const e of lockPurge.errors) console.error(`  [!] ${e}`)
+        // 旧平台分区迁移清理：只在上传之后执行，且内部逐个回读目标 sha256 验证一致 + 内容等价才删远端旧文件
+        if (!up.ok) console.log('迁移清理提示：替换上传有错误，未通过云端目标字节回读验证的旧分区一律保留不删')
+        const mig = await processMigrationCleanup(w, dshHome, repoRoot)
+        for (const line of mig.lines) console.log(line)
+        for (const e of mig.errors) console.error(`  [!] 迁移清理：${e}`)
+        for (const p of mig.pendingNotes.slice(0, 5)) console.log(`  [i] ${p}`)
         return up.ok ? 0 : 1
       }
       return 0

@@ -1385,9 +1385,9 @@ console.log('== 0.3.36：空分支判据 / 根外路径清单 / 覆盖体检 =='
       (() => {
         const i = engSrc.indexOf('const delQ = readCloudDeleteQueue(dshHome)')
         const j = engSrc.indexOf('const up = await uploadRepo(w, repoRoot)')
-        return i > 0 && j > i && engSrc.slice(i, j).includes('deletePrefixes(w, delQ.prefixes)') && engSrc.slice(i, j).includes('clearCloudDeleteQueue(dshHome)')
+        return i > 0 && j > i && engSrc.slice(i, j).includes('deletePrefixes(w, delQ.prefixes)') && engSrc.slice(i, j).includes('writeCloudDeletePrefixes(dshHome, del.remaining || [])')
       })(),
-      '队列消费顺序错或没清空')
+      '队列消费顺序错或未按完成结果更新队列')
     check('安全拦截的文件同时从镜像剔除（与 sync.ps1 一致，否则每轮重复拦）',
       /skipReason === 'secret' \|\| skipReason === 'profile'[\s\S]{0,200}rmSync/.test(wdSrc),
       '只跳过不删镜像：待推送计数永远清不干净')
@@ -3314,12 +3314,15 @@ check('反馈请求体上限放宽到 160MB（否则附件必被 64KB 拦掉）'
     mkdirSync(join(lRepo, 'prompt', lane), { recursive: true })
     writeFileSync(join(lRepo, 'prompt', lane, 'AGENTS.md'), '# old lane\n')
     const lcap2 = lEng.capture({ repoRoot: lRepo, dshHome: lHome, appRoot: '/Applications/DeepSeek Harness.app' })
-    check('旧平台分区迁移：capture 写共享根后清理旧分区并入云端删除队列',
+    const migQ39 = JSON.parse(readFileSync(join(lHome, 'config-sync-migration-cleanup.json'), 'utf8'))
+    const userDelQ39 = (() => { try { return JSON.parse(readFileSync(join(lHome, 'config-sync-delete-cloud.json'), 'utf8')).prefixes } catch { return [] } })()
+    check('旧平台分区迁移：capture 写共享根后清理本地旧分区并单独入迁移清理队列（与用户 deleteCloud 队列分离）',
       lcap2.ok === true
       && existsSync(join(lRepo, 'profile', 'package.json'))
       && !existsSync(join(lRepo, 'profile', lane))
       && !existsSync(join(lRepo, 'prompt', lane))
-      && (() => { try { return JSON.parse(readFileSync(join(lHome, 'config-sync-delete-cloud.json'), 'utf8')).prefixes.includes(`profile/${lane}`) } catch { return false } })())
+      && migQ39.items.some((x) => x.rel === `profile/${lane}` && Array.isArray(x.files) && Array.isArray(x.targets))
+      && !userDelQ39.includes(`profile/${lane}`))
 
     const rulesMod = await import(pathToFileURL(join(repoRootOfTools, 'runtime', 'extra-rules.mjs')).href)
     mkdirSync(join(lStage, 'slots', 'bot'), { recursive: true })
@@ -4863,6 +4866,142 @@ Write-Output ("HITS=" + $script:transHits)`
   } finally {
     process.env.DSH_HOME = keepHomeEnv
     rmSync(ms, { recursive: true, force: true })
+  }
+}
+
+// ── issue #39 静态顺序与跨语言队列兼容 + 真实 pwsh 调用 webdav.mjs upload 故障注入验证 ──
+{
+  const st39 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss39-'))
+  try {
+    const readRt = (name) => readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', name), 'utf8').replace(/\r\n/g, '\n')
+    const seSrc = readRt('sync-engine.mjs')
+    const psSyncSrc = readRt('sync.ps1')
+    const wdSrc = readRt('webdav.mjs')
+    const upIdxSe = seSrc.indexOf('const up = await uploadRepo(w, repoRoot)')
+    const migIdxSe = seSrc.indexOf('await processMigrationCleanup(w, dshHome, repoRoot)', upIdxSe)
+    check('issue #39 Node WebDAV push 迁移清理严格在 uploadRepo 之后调用',
+      upIdxSe > 0 && migIdxSe > upIdxSe && wdSrc.includes('processMigrationCleanup'))
+    check('issue #39 sync.ps1 WebDAV push 不再无条件删除 deleteCloud 队列文件，迁移清理由 upload 内部后置执行',
+      (() => {
+        const wdBlock = psSyncSrc.slice(Math.max(0, psSyncSrc.indexOf("Invoke-WebdavAction 'delete-paths'") - 400), psSyncSrc.indexOf("Invoke-WebdavAction 'upload'") + 120)
+        return psSyncSrc.includes("Invoke-WebdavAction 'upload'") && !wdBlock.includes('Remove-Item -LiteralPath $delQueue -Force')
+          && wdSrc.includes('processMigrationCleanup(w, dshHome, repoRoot)') && wdSrc.includes('writeCloudDeletePrefixes(dshHome, r.remaining')
+      })())
+    check('issue #39 迁移清理队列文件名列入私有不同步名单（不把自己抓进仓库）',
+      readRt('extra-rules.mjs').includes("'config-sync-migration-cleanup.json'") && readRt('dsh-sync-common.ps1').includes("'config-sync-migration-cleanup.json'"))
+
+    const pwsh39 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh39 && (process.platform === 'win32' || existsSync(pwsh39))) {
+      const http = await import('node:http')
+      const wdMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'webdav.mjs')).href)
+      const hHome = join(st39, 'xlang-home')
+      mkdirSync(hHome, { recursive: true })
+      const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+      const promptLeaf39 = 'AGENTS.md'
+      const promptRel39 = 'prompt/darwin/' + promptLeaf39
+      const cmdAdd = `. '${commonPath}'; Add-SyncMigrationCleanup '${hHome}' '${promptRel39}' @('prompt/${promptLeaf39}') @('${promptRel39}') 'prompt-lane' 'darwin'; 'ADDED'`
+      const rAdd = spawnSync(pwsh39, ['-NoProfile', '-Command', cmdAdd], { encoding: 'utf8', timeout: 30000 })
+      const qItems = wdMod.readMigrationCleanupQueue(hHome)
+      check('issue #39 PowerShell Add-SyncMigrationCleanup 队列与 Node readMigrationCleanupQueue 格式互通',
+        rAdd.status === 0 && String(rAdd.stdout).includes('ADDED') && qItems.length === 1 && qItems[0].kind === 'prompt-lane' && qItems[0].files[0] === promptRel39,
+        `stdout=${String(rAdd.stdout).slice(-200)} items=${JSON.stringify(qItems)}`)
+
+      const davRoot39 = join(st39, 'dav-root')
+      mkdirSync(davRoot39, { recursive: true })
+      const flagFile = join(st39, 'fail-put.flag')
+      writeFileSync(flagFile, '1')
+      const opsFile = join(st39, 'ops.log')
+      const srvScript = join(st39, 'mock-dav.cjs')
+      writeFileSync(srvScript, [
+        "const http = require('node:http'), fs = require('node:fs'), path = require('node:path')",
+        "const root = process.argv[2], opsFile = process.argv[3], flagFile = process.argv[4], promptLeaf = process.argv[5]",
+        "const srv = http.createServer((req, res) => {",
+        "  const u = new URL(req.url, 'http://x')",
+        "  const rel = decodeURIComponent(u.pathname).replace(/^\\/dav\\/?/, '')",
+        "  fs.appendFileSync(opsFile, req.method + ' ' + rel + '\\n')",
+        "  const abs = path.join(root, rel)",
+        "  if (req.method === 'PROPFIND') {",
+        "    if (!fs.existsSync(abs)) { res.writeHead(404); res.end(); return }",
+        "    const items = []",
+        "    const addItem = (p) => {",
+        "      const st = fs.statSync(p), isDir = st.isDirectory()",
+        "      const r = '/dav/' + path.relative(root, p).split(path.sep).join('/').split('/').map(encodeURIComponent).join('/') + (isDir ? '/' : '')",
+        "      items.push('<d:response><d:href>' + r + '</d:href><d:propstat><d:prop><d:resourcetype>' + (isDir ? '<d:collection/>' : '') + '</d:resourcetype><d:getcontentlength>' + (isDir ? 0 : st.size) + '</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>')",
+        "    }",
+        "    addItem(abs)",
+        "    if (fs.statSync(abs).isDirectory()) for (const n of fs.readdirSync(abs)) addItem(path.join(abs, n))",
+        "    res.writeHead(207, { 'content-type': 'application/xml' }); res.end('<?xml version=\\'1.0\\'?><d:multistatus xmlns:d=\\'DAV:\\'>' + items.join('') + '</d:multistatus>'); return",
+        "  }",
+        "  if (req.method === 'PUT') {",
+        "    const chunks = []",
+        "    req.on('data', (c) => chunks.push(c))",
+        "    req.on('end', () => {",
+        "      if (fs.existsSync(flagFile) && rel.endsWith('prompt/' + promptLeaf)) { res.writeHead(500); res.end('fail put'); return }",
+        "      fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, Buffer.concat(chunks)); res.writeHead(201); res.end()",
+        "    }); return",
+        "  }",
+        "  if (req.method === 'GET' || req.method === 'HEAD') {",
+        "    if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) { res.writeHead(404); res.end(); return }",
+        "    const b = fs.readFileSync(abs); res.writeHead(200, { 'content-length': String(b.length) }); res.end(req.method === 'HEAD' ? undefined : b); return",
+        "  }",
+        "  if (req.method === 'DELETE') { if (fs.existsSync(abs)) fs.rmSync(abs, { force: true }); res.writeHead(204); res.end(); return }",
+        "  if (req.method === 'MKCOL') { if (fs.existsSync(abs)) { res.writeHead(405); res.end(); return } fs.mkdirSync(abs, { recursive: true }); res.writeHead(201); res.end(); return }",
+        "  res.writeHead(405); res.end()",
+        "})",
+        "srv.listen(0, '127.0.0.1', () => { if (process.send) process.send({ port: srv.address().port }) })"
+      ].join('\n'))
+      const { spawn } = await import('node:child_process')
+      const srvChild = spawn(process.execPath, [srvScript, davRoot39, opsFile, flagFile, promptLeaf39], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+      const port = await new Promise((resolveP, rejectP) => {
+        const timer = setTimeout(() => rejectP(new Error('mock dav start timeout')), 10000)
+        srvChild.on('message', (m) => { if (m && m.port) { clearTimeout(timer); resolveP(m.port) } })
+        srvChild.on('exit', (c) => { clearTimeout(timer); rejectP(new Error('mock dav exited early ' + c)) })
+      })
+      try {
+        const davUrl = `http://127.0.0.1:${port}/dav`
+        const hPs = join(st39, 'ps-dav-home')
+        mkdirSync(hPs, { recursive: true })
+        writeFileSync(join(hPs, 'dsh-config-sync.json'), JSON.stringify({ webdavUrl: davUrl, webdavDir: 'sync39', syncMode: 'webdav' }))
+        const rPs = join(st39, 'ps-dav-repo')
+        mkdirSync(join(rPs, 'prompt'), { recursive: true })
+        writeFileSync(join(rPs, 'prompt', promptLeaf39), 'NEW_ROOT\n' + promptRel39 + '_LEGACY_BODY\n', 'utf8')
+        mkdirSync(join(davRoot39, 'sync39', 'prompt', 'darwin'), { recursive: true })
+        writeFileSync(join(davRoot39, 'sync39', 'prompt', promptLeaf39), 'OLD_ROOT', 'utf8')
+        writeFileSync(join(davRoot39, 'sync39', promptRel39), promptRel39 + '_LEGACY_BODY', 'utf8')
+        wdMod.addMigrationCleanup(hPs, { rel: promptRel39, kind: 'prompt-lane', lane: 'darwin', targets: ['prompt/' + promptLeaf39], files: [promptRel39] })
+
+        const wdScript = join(TEST_RUNTIME_ROOT, 'runtime', 'webdav.mjs').replace(/'/g, "''")
+        const psInvoke = `$env:DSH_SYNC_ALLOW_INSECURE = '1'; $env:ErrorActionPreference = 'Continue'; & '${process.execPath}' '${wdScript}' upload -DshHome '${hPs}' -RepoRoot '${rPs}' 2>&1 | Out-Null; exit $LASTEXITCODE`
+        writeFileSync(opsFile, '')
+        const rFail = spawnSync(pwsh39, ['-NoProfile', '-Command', psInvoke], { encoding: 'utf8', timeout: 45000 })
+        check('issue #39 真实 pwsh 执行 webdav.mjs upload（独立服务注入 PUT 500）：退出码非 0、无 DELETE 旧分区、原文与队列保留',
+          rFail.status !== null && rFail.status !== 0
+          && existsSync(join(davRoot39, 'sync39', promptRel39))
+          && String(readFileSync(join(davRoot39, 'sync39', promptRel39), 'utf8')) === promptRel39 + '_LEGACY_BODY'
+          && wdMod.readMigrationCleanupQueue(hPs).length === 1
+          && !readFileSync(opsFile, 'utf8').includes('DELETE '),
+          `rc=${rFail.status} err=${String(rFail.stderr).slice(-200)}`)
+
+        rmSync(flagFile, { force: true }) // 关掉 PUT 故障开关
+        writeFileSync(opsFile, '')
+        const rOk = spawnSync(pwsh39, ['-NoProfile', '-Command', psInvoke], { encoding: 'utf8', timeout: 45000 })
+        const opsText = readFileSync(opsFile, 'utf8')
+        const pIdx = opsText.indexOf('PUT sync39/prompt/' + promptLeaf39)
+        const dIdx = opsText.indexOf('DELETE sync39/' + promptRel39)
+        check('issue #39 真实 pwsh 执行 webdav.mjs upload（恢复后）：退出码 0、PUT 共享根在 DELETE 旧分区之前、队列清空',
+          rOk.status === 0 && pIdx >= 0 && dIdx > pIdx
+          && !existsSync(join(davRoot39, 'sync39', promptRel39))
+          && String(readFileSync(join(davRoot39, 'sync39', 'prompt', promptLeaf39), 'utf8')) === String(readFileSync(join(rPs, 'prompt', promptLeaf39), 'utf8'))
+          && wdMod.readMigrationCleanupQueue(hPs).length === 0,
+          `rc=${rOk.status} put=${pIdx} del=${dIdx} err=${String(rOk.stderr).slice(-200)}`)
+      } finally {
+        try { srvChild.kill('SIGKILL') } catch { }
+      }
+    }
+  } finally {
+    rmSync(st39, { recursive: true, force: true })
   }
 }
 

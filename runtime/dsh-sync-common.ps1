@@ -666,6 +666,7 @@ $SyncPrivateFileNames = @(
   'config-sync-roots.json',
   'config-sync-scope.json',
   'config-sync-delete-cloud.json',
+  'config-sync-migration-cleanup.json',
   'config-sync-extra.json',
   'sync-notices.json',
   '.credentials.yaml',
@@ -1078,6 +1079,46 @@ function Add-SyncDeleteCloudPrefix([string]$rel) {
   if ($norm -and -not $script:SyncDeleteCloudPrefixes.Contains($norm)) {
     [void]$script:SyncDeleteCloudPrefixes.Add($norm)
   }
+}
+
+function Read-SyncMigrationCleanupItems([string]$DshHome) {
+  $p = Join-Path $DshHome 'config-sync-migration-cleanup.json'
+  if (-not (Test-Path -LiteralPath $p)) { return @() }
+  try {
+    $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
+    $items = @()
+    if ($obj -and $obj.items) { $items = @($obj.items) }
+    return $items
+  } catch { return @() }
+}
+
+# 与 Node webdav.mjs addMigrationCleanup 同语义：迁移清理单独入 config-sync-migration-cleanup.json，
+# 绝不用用户「删除云端副本」队列（后者会在上传前删除，迁移清理必须在上传并回读验证后才删）。
+function Add-SyncMigrationCleanup([string]$DshHome, [string]$Rel, [string[]]$Targets, [string[]]$Files, [string]$Kind = 'file', [string]$Lane = '') {
+  if (-not $DshHome -or -not $Rel -or -not $Targets -or $Targets.Count -eq 0) { return }
+  $norm = $Rel.Replace('\', '/').Trim('/')
+  $tList = @($Targets | ForEach-Object { ([string]$_).Replace('\', '/') } | Where-Object { $_ })
+  $fList = @($Files | ForEach-Object { ([string]$_).Replace('\', '/') } | Where-Object { $_ })
+  if ($fList.Count -eq 0) { $fList = @($norm) }
+  $existing = @(Read-SyncMigrationCleanupItems $DshHome)
+  $merged = New-Object System.Collections.ArrayList
+  $found = $false
+  foreach ($it in $existing) {
+    if ([string]$it.rel -eq $norm) {
+      $found = $true
+      $allT = @(@($it.targets) + $tList) | Select-Object -Unique
+      $allF = @(@($it.files) + $fList) | Select-Object -Unique
+      $merged.Add([pscustomobject]@{ rel = $norm; kind = $(if ($Kind -eq 'prompt-lane') { $Kind } else { [string]$it.kind }); lane = $(if ($Lane) { $Lane } else { [string]$it.lane }); targets = $allT; files = $allF }) | Out-Null
+    } else {
+      $merged.Add($it) | Out-Null
+    }
+  }
+  if (-not $found) {
+    $merged.Add([pscustomobject]@{ rel = $norm; kind = $Kind; lane = $Lane; targets = $tList; files = $fList }) | Out-Null
+  }
+  $outPath = Join-Path $DshHome 'config-sync-migration-cleanup.json'
+  $json = ([ordered]@{ items = @($merged.ToArray()) } | ConvertTo-Json -Depth 6)
+  [void](Write-FileAtomic $outPath $json (New-Object Text.UTF8Encoding($false, $false)))
 }
 
 function Save-SyncDeleteCloudQueue([string]$DshHome) {

@@ -169,7 +169,7 @@ function readdirSync2(dir) { return readdirSyncImpl(dir, { withFileTypes: true }
 export const PRIVATE_FILE_NAMES = [
   'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json',
   'config-sync-state.json', 'config-sync-roots.json', 'config-sync-scope.json',
-  'config-sync-delete-cloud.json', 'config-sync-extra.json', 'sync-notices.json',
+  'config-sync-delete-cloud.json', 'config-sync-migration-cleanup.json', 'config-sync-extra.json', 'sync-notices.json',
   '.credentials.yaml', '.env', 'dsh-ssh-master.key',
 ]
 
