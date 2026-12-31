@@ -193,7 +193,7 @@ const PEM_HEAD_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|PuTTY-User-Key-F
  * `runtime/extra-rules.mjs`、`tools/selftest.mjs` 全被判成凭据文件跳过 —— 打出来的 zip 缺关键文件，
  * 对方机器解出来是个装不上的插件。真实令牌（GitHub 前缀）和私钥头仍然一律拦，那道门不看扩展名。
  */
-const CODE_EXTS = new Set([
+export const CODE_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.css', '.scss', '.less',
   '.html', '.md', '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.py', '.rb', '.go', '.rs', '.java',
   '.c', '.h', '.cpp', '.bat', '.cmd', '.sql', '.proto',

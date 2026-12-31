@@ -696,6 +696,25 @@ $SyncExtraSecretMarkers = @(
   'authorization: bearer', 'github_token=', 'gh_token='
 )
 $SyncGitHubTokenPattern = 'gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+$SyncPemHeadPattern = '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|PuTTY-User-Key-File-[0-9]'
+# 与 runtime/extra-rules.mjs 的 CODE_EXTS 一致：源码扩展名不做「字段名子串」扫描（否则名单定义文件自身被误杀），
+# GitHub token / PEM 私钥头 / 运行时真实密钥仍对所有扩展名拦截；两边一致性由 selftest 断言。
+$SyncExtraCodeExts = @(
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.css', '.scss', '.less',
+  '.html', '.md', '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.py', '.rb', '.go', '.rs', '.java',
+  '.c', '.h', '.cpp', '.bat', '.cmd', '.sql', '.proto'
+)
+
+function Get-SyncRepoRunnerFiles {
+  # 与 sync-engine.mjs ensureRepoRunner 写入仓库根/tools 的执行体清单一致（含全部 .mjs 模块与 tools 子路径）
+  return @(
+    'sync-engine.mjs', 'platform.mjs', 'contract.mjs', 'machines.mjs', 'webdav.mjs', 'conversations.mjs',
+    'zip.mjs', 'extra-rules.mjs', 'settings-sources.mjs', 'porting.mjs', 'atomic-write.mjs', 'prompt-merge.mjs',
+    'post-exit.mjs', 'install-plugin.mjs',
+    'apply.ps1', 'capture.ps1', 'sync.ps1', 'restore.ps1', 'post-exit.ps1', 'dsh-sync-common.ps1',
+    'tools/session-log-guard.mjs', 'tools/session-log-lib.mjs', 'tools/fix-session-cwd.mjs', 'tools/session-cache-guard.mjs'
+  )
+}
 
 $script:ActiveSecretCache = $null
 function Get-ActiveRuntimeSecrets([string]$DshHomeHint = '') {
@@ -769,9 +788,13 @@ function Test-SyncExtraSecret([string]$file, [string]$DshHomeHint = '') {
     # 也不会因为非法 UTF-8 序列抛错。旧写法「含 NUL 就 return $false」等于给二进制开后门。
     $rawText = [Text.Encoding]::GetEncoding(28591).GetString($sample)
     if ($rawText -match $SyncGitHubTokenPattern) { return $true }
+    if ($rawText -match $SyncPemHeadPattern) { return $true }
     foreach ($sec in (Get-ActiveRuntimeSecrets $DshHomeHint)) {
       if ($rawText.Contains($sec)) { return $true }
     }
+    # 与 JS looksSecretFile 对齐：源码扩展名跳过 SECRET_MARKERS 字段名子串扫描，上面的真实凭据检查不豁免。
+    $ext = [IO.Path]::GetExtension($file).ToLowerInvariant()
+    if ($SyncExtraCodeExts -contains $ext) { return $false }
     $text = $rawText.ToLowerInvariant()
     foreach ($m in $SyncExtraSecretMarkers) { if ($text.Contains($m)) { return $true } }
     return $false

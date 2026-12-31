@@ -1295,9 +1295,10 @@ console.log('== 空白本机仓库：只允许拉取 ==')
     && /--force-with-lease/.test(syncNew)
     && /Initialize-EmptyRepo \$remoteUrlForPush/.test(syncNew),
     'sync.ps1 push 仍按分支数拒绝，或空分支覆盖时没有 --force-with-lease（会被 non-fast-forward 拒）')
+  const psCommon38 = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1'), 'utf8').replace(/\r\n/g, '\n')
   check('初始化推送会写仓库骨架与版本契约',
-    /apply\.ps1', 'capture\.ps1', 'sync\.ps1', 'restore\.ps1', 'post-exit\.ps1', 'dsh-sync-common\.ps1'/.test(syncNew)
-    && /host-contract\.json/.test(syncNew),
+    /Get-SyncRepoRunnerFiles/.test(syncNew) && /host-contract\.json/.test(syncNew)
+    && /'apply\.ps1', 'capture\.ps1', 'sync\.ps1', 'restore\.ps1', 'post-exit\.ps1', 'dsh-sync-common\.ps1'/.test(psCommon38),
     '初始化推送只推 settings，远端会变成「没有执行体」的半截仓库')
   check('面板：空目录不算「必须设置」，徽标不标红',
     /const missing = Boolean\(props\.data\) && !repo\.exists && !repo\.empty/.test(clientNew)
@@ -5365,6 +5366,108 @@ Write-Output ("HITS=" + $script:transHits)`
   } finally {
     process.env.DSH_HOME = keepHomeEnv
     rmSync(ms, { recursive: true, force: true })
+  }
+}
+
+// ── issue #38：PowerShell 凭据门禁 CODE_EXTS 源码豁免 + PEM/token/运行时密钥仍全拦 + 执行体清单与 exclude 自愈 ──
+{
+  const st38 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss38-'))
+  try {
+    const erMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs')).href)
+    const engMod = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'sync-engine.mjs')).href)
+    const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+
+    const pwsh38 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+
+    // 1) JS 侧自身判 extra-rules.mjs 为非凭据（CODE_EXTS 豁免存在）
+    check('issue #38 JS looksSecretFile 不误判 extra-rules.mjs', erMod.looksSecretFile(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs'), 'extra-rules.mjs') === false)
+
+    // 2) ensureRepoRunner 实际写入仓库根的全部执行体都必须在 PS Get-SyncRepoRunnerFiles 名单里
+    const repoRunnerDir = join(st38, 'repo-runner')
+    mkdirSync(repoRunnerDir, { recursive: true })
+    engMod.ensureRepoRunner(repoRunnerDir)
+    const allRunnerFiles = []
+    const walkR = (d, prefix) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const r = prefix ? prefix + '/' + e.name : e.name
+        if (e.isDirectory()) walkR(join(d, e.name), r)
+        else allRunnerFiles.push(r)
+      }
+    }
+    walkR(repoRunnerDir, '')
+
+    if (pwsh38 && (process.platform === 'win32' || existsSync(pwsh38))) {
+      // 收集 PS 名单并 JSON 输出
+      const cmdList = `. '${commonPath}'; @(Get-SyncRepoRunnerFiles) | ConvertTo-Json -Compress`
+      const rList = spawnSync(pwsh38, ['-NoProfile', '-Command', cmdList], { encoding: 'utf8', timeout: 30000 })
+      let psRunnerList = []
+      try { psRunnerList = JSON.parse(String(rList.stdout).trim() || '[]') } catch { psRunnerList = [] }
+      if (!Array.isArray(psRunnerList)) psRunnerList = [psRunnerList]
+      const missingFromPs = allRunnerFiles.filter((f) => !psRunnerList.includes(f))
+      check('issue #38 Get-SyncRepoRunnerFiles 覆盖 ensureRepoRunner 全部执行体（含 extra-rules.mjs 与 tools/）',
+        rList.status === 0 && allRunnerFiles.length >= 20 && missingFromPs.length === 0,
+        `all=${allRunnerFiles.length} ps=${psRunnerList.length} missing=${JSON.stringify(missingFromPs)}`)
+
+      // 3) CODE_EXTS 集合 JS/PS 完全一致（大小写不敏感）
+      const rExt = spawnSync(pwsh38, ['-NoProfile', '-Command', `. '${commonPath}'; @($SyncExtraCodeExts) | ConvertTo-Json -Compress`], { encoding: 'utf8', timeout: 30000 })
+      let psExts = []
+      try { psExts = JSON.parse(String(rExt.stdout).trim() || '[]') } catch { psExts = [] }
+      if (!Array.isArray(psExts)) psExts = [psExts]
+      const jsExts = [...erMod.CODE_EXTS].map((x) => String(x).toLowerCase()).sort()
+      const psExtsNorm = psExts.map((x) => String(x).toLowerCase()).sort()
+      check('issue #38 JS CODE_EXTS 与 PS $SyncExtraCodeExts 完全一致', JSON.stringify(jsExts) === JSON.stringify(psExtsNorm), `js=${jsExts.length} ps=${psExtsNorm.length}`)
+
+      // 4) 凭据判定行为：extra-rules.mjs 返回 false；源码内 GitHub token / PEM 仍返回 true；非源码 JSON 含 password 标记返回 true
+      const tokenCodeFile = join(st38, 'fake-token.mjs')
+      writeFileSync(tokenCodeFile, 'const x = "' + 'ghp_' + 'A'.repeat(36) + '"\n', 'utf8')
+      const pemCodeFile = join(st38, 'fake-pem.ps1')
+      writeFileSync(pemCodeFile, '-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n', 'utf8')
+      const jsonMarkerFile = join(st38, 'data.json')
+      writeFileSync(jsonMarkerFile, '{"password": "not-a-real-value-here"}\n', 'utf8')
+      const extraRulesCopy = join(st38, 'extra-rules.mjs')
+      writeFileSync(extraRulesCopy, readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs')))
+      const cmdSec = [
+        `. '${commonPath}'`,
+        `$a = Test-SyncExtraSecret '${extraRulesCopy.replace(/'/g, "''")}'`,
+        `$b = Test-SyncExtraSecret '${tokenCodeFile.replace(/'/g, "''")}'`,
+        `$c = Test-SyncExtraSecret '${pemCodeFile.replace(/'/g, "''")}'`,
+        `$d = Test-SyncExtraSecret '${jsonMarkerFile.replace(/'/g, "''")}'`,
+        `'RESULT=' + (@([bool]$a, [bool]$b, [bool]$c, [bool]$d) -join ',')`,
+      ].join('\n')
+      const rSec = spawnSync(pwsh38, ['-NoProfile', '-Command', cmdSec], { encoding: 'utf8', timeout: 30000 })
+      check('issue #38 pwsh Test-SyncExtraSecret：extra-rules.mjs=false、token/PEM/JSON password 仍=true',
+        rSec.status === 0 && String(rSec.stdout).includes('RESULT=False,True,True,True'),
+        String(rSec.stdout).slice(-300) + ' ' + String(rSec.stderr).slice(-300))
+    }
+
+    // 5) Remove-GitExcludeEntries：清理 /extra-rules.mjs 等执行体条目但保留 /secrets.json，无 BOM
+    const fakeGitRepo = join(st38, 'fake-git-repo')
+    mkdirSync(join(fakeGitRepo, '.git', 'info'), { recursive: true })
+    const exFile = join(fakeGitRepo, '.git', 'info', 'exclude')
+    writeFileSync(exFile, '\uFEFF# comment\r\n/extra-rules.mjs\r\n/settings/extra.json\r\n/secrets.json\r\n', 'utf8')
+    if (pwsh38 && (process.platform === 'win32' || existsSync(pwsh38))) {
+      const syncPsPath = join(TEST_RUNTIME_ROOT, 'runtime', 'sync.ps1').replace(/'/g, "''")
+      // 直接抽取 Remove-GitExcludeEntries 函数块定义执行（无需跑整个 sync.ps1 主流程）
+      const psSrc = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'sync.ps1'), 'utf8')
+      const fnStart = psSrc.indexOf('function Remove-GitExcludeEntries')
+      const fnEnd = psSrc.indexOf('\n}\r\n', fnStart) >= 0 ? psSrc.indexOf('\n}\r\n', fnStart) + 3 : psSrc.indexOf('\n}\n', fnStart) + 3
+      const fnText = psSrc.slice(fnStart, fnEnd)
+      const tmpFnFile = join(st38, 'remove-exclude-fn.ps1')
+      writeFileSync(tmpFnFile, fnText, 'utf8')
+      const cmdEx = `$RepoRoot = '${fakeGitRepo.replace(/'/g, "''")}'; . '${tmpFnFile.replace(/'/g, "''")}'; Remove-GitExcludeEntries @('extra-rules.mjs', 'settings/extra.json'); 'DONE'`
+      const rEx = spawnSync(pwsh38, ['-NoProfile', '-Command', cmdEx], { encoding: 'utf8', timeout: 30000 })
+      const outBytes = readFileSync(exFile)
+      const outText = outBytes.toString('utf8')
+      check('issue #38 Remove-GitExcludeEntries 精确移除执行体误排除项、保留其他排除且无 BOM',
+        rEx.status === 0 && String(rEx.stdout).includes('DONE') && !outText.includes('/extra-rules.mjs') && !outText.includes('/settings/extra.json')
+        && outText.includes('/secrets.json') && outText.includes('# comment') && !(outBytes[0] === 0xEF && outBytes[1] === 0xBB && outBytes[2] === 0xBF),
+        `text=${JSON.stringify(outText)} err=${String(rEx.stderr).slice(-200)}`)
+      void syncPsPath
+    }
+  } finally {
+    rmSync(st38, { recursive: true, force: true })
   }
 }
 
