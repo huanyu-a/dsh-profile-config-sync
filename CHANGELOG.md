@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.10.0...v0.10.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **sync:** apply 只展开本次仓库写入的文件并容忍单文件占用/二进制缓存 ([0fd2b96](https://github.com/huanyu-a/dsh-profile-config-sync/commit/0fd2b967d6089fe4af7497c9cc2f0a63cdc96032)), closes [#43](https://github.com/huanyu-a/dsh-profile-config-sync/issues/43)
+* **sync:** 修复 [#42](https://github.com/huanyu-a/dsh-profile-config-sync/issues/42) 凭据门禁注释误判与 [#43](https://github.com/huanyu-a/dsh-profile-config-sync/issues/43) apply 扫描锁定 cache 中断 ([3d09de7](https://github.com/huanyu-a/dsh-profile-config-sync/commit/3d09de7377af23e8cb44ffff551add68b6ca6ee9))
+* **sync:** 凭据标记扫描剥离配置注释并按真实令牌形态判定 Bearer，拦截文件先留底 ([a1e11ec](https://github.com/huanyu-a/dsh-profile-config-sync/commit/a1e11ec960da5ecf9b4903ed9ab0bc825a7cd090)), closes [#42](https://github.com/huanyu-a/dsh-profile-config-sync/issues/42)
+
 ## [0.10.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.1...v0.10.0) (2027-01-01)
 
 
