@@ -5750,5 +5750,89 @@ Write-Output ("HITS=" + $script:transHits)`
   }
 }
 
+
+// ── issue #42：注释占位文字不误判凭据 + authorization: bearer 真实令牌仍拦 + 门禁拦截文件留底 ──
+{
+  const st42 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss42-'))
+  try {
+    const rules42 = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs')).href)
+    const yamlCommentPlaceholder = [
+      'providers:',
+      '  yuanbao:',
+      '    #   鉴权      Authorization: Bearer <元宝搜索控制台 API Key>',
+      '    endpoint: https://example.test/v1',
+      '',
+    ].join('\n')
+    const yamlRealBearer = 'headers:\n  Authorization: Bearer abcdefghijklmnop123456\n'
+    const yamlRealTokenInComment = '# Authorization: Bearer abcdefghijklmnop123456\nname: x\n'
+    const yamlGhTokenInComment = '# token ghp_' + 'A'.repeat(36) + '\nname: x\n'
+    const yamlPassword = '{"password": "not-a-placeholder-value"}\n'
+    const yamlQuotedHash = 'note: "text # not a comment Authorization: Bearer abcdefghijklmnop"\n'
+
+    const f = (name, text) => { const p = join(st42, name); writeFileSync(p, text, 'utf8'); return p }
+    check('issue #42 JS looksSecretFile：YAML 注释里的 Authorization: Bearer <占位> 不再误判',
+      rules42.looksSecretFile(f('comment-placeholder.yml', yamlCommentPlaceholder), 'cordis.patch.yml') === false)
+    check('issue #42 JS looksSecretFile：未注释占位符不误判；未注释真实形态 Bearer 令牌仍拦',
+      rules42.looksSecretFile(f('bare-placeholder.yml', 'Authorization: Bearer <YOUR_TOKEN_HERE>\n'), 'a.yml') === false
+      && rules42.looksSecretFile(f('real-bearer.yml', yamlRealBearer), 'a.yml') === true)
+    check('issue #42 JS looksSecretFile：注释行不参与 Bearer 标记扫描（注释内普通串不拦）；但真实 ghp_ 令牌仍全文拦截',
+      rules42.looksSecretFile(f('real-bearer-comment.yml', yamlRealTokenInComment), 'a.yml') === false
+      && rules42.looksSecretFile(f('gh-in-comment.yml', yamlGhTokenInComment), 'a.yml') === true)
+    check('issue #42 JS looksSecretFile：password 字段与引号内文本仍按原规则处理',
+      rules42.looksSecretFile(f('password.json', yamlPassword), 'a.json') === true
+      && rules42.looksSecretFile(f('quoted-hash.yml', yamlQuotedHash), 'a.yml') === true)
+
+    const pwsh42 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh42 && (process.platform === 'win32' || existsSync(pwsh42))) {
+      const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+      const cases = [
+        ['comment-placeholder.yml', yamlCommentPlaceholder, false],
+        ['bare-placeholder.yml', 'Authorization: Bearer <YOUR_TOKEN_HERE>\n', false],
+        ['real-bearer.yml', yamlRealBearer, true],
+        ['real-bearer-comment.yml', yamlRealTokenInComment, false],
+        ['gh-in-comment.yml', yamlGhTokenInComment, true],
+        ['password.json', yamlPassword, true],
+        ['quoted-hash.yml', yamlQuotedHash, true],
+      ]
+      const cmdParts = [`. '${commonPath}'`]
+      for (const [name, text, expected] of cases) {
+        const fp = join(st42, name)
+        writeFileSync(fp, text, 'utf8')
+        cmdParts.push(`$r = Test-SyncExtraSecret '${fp.replace(/'/g, "''")}'; if ($r -ne [bool]${expected ? '$true' : '$false'}) { Write-Output 'FAIL ${name}: ' + $r; exit 1 }`)
+      }
+      cmdParts.push(`'PS42_ALL_OK'`)
+      const r42 = spawnSync(pwsh42, ['-NoProfile', '-Command', cmdParts.join('\n')], { encoding: 'utf8', timeout: 30000 })
+      check('issue #42 真实 pwsh Test-SyncExtraSecret：注释占位不误判、真实令牌/Bearer/password 仍拦（与 JS 一致）',
+        r42.status === 0 && String(r42.stdout).includes('PS42_ALL_OK'), `stdout=${String(r42.stdout).slice(-400)} stderr=${String(r42.stderr).slice(-300)}`)
+
+      // Save-BlockedRepoFile 留底并移出仓库镜像
+      const syncSrc42 = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'sync.ps1'), 'utf8')
+      const fnStart = syncSrc42.indexOf('function Save-BlockedRepoFile')
+      const fnEnd = syncSrc42.indexOf('\n}\r\n', fnStart) >= 0 ? syncSrc42.indexOf('\n}\r\n', fnStart) + 3 : syncSrc42.indexOf('\n}\n', fnStart) + 3
+      const fnFile = join(st42, 'save-blocked-fn.ps1')
+      writeFileSync(fnFile, syncSrc42.slice(fnStart, fnEnd), 'utf8')
+      const repoDir = join(st42, 'repo-mirror')
+      mkdirSync(join(repoDir, 'profile'), { recursive: true })
+      const victim = join(repoDir, 'profile', 'cordis.patch.yml')
+      writeFileSync(victim, 'secret-ish content for backup test\n', 'utf8')
+      const homeDir = join(st42, 'home42')
+      mkdirSync(homeDir, { recursive: true })
+      const cmdBk = `$DshHome = '${homeDir.replace(/'/g, "''")}'; . '${fnFile.replace(/'/g, "''")}'; $r = Save-BlockedRepoFile '${victim.replace(/'/g, "''")}' 'profile/cordis.patch.yml' 'secret'; if (-not $r) { exit 1 }; Write-Output ('BK=' + $r)`
+      const rBk = spawnSync(pwsh42, ['-NoProfile', '-Command', cmdBk], { encoding: 'utf8', timeout: 30000 })
+      const mBk = /BK=(.*)/.exec(String(rBk.stdout || ''))
+      const bkPath = mBk ? mBk[1].trim() : ''
+      check('issue #42 真实 pwsh Save-BlockedRepoFile：命中文件从仓库镜像移出前先留底到 backups/blocked-secret-*，原文不丢',
+        rBk.status === 0 && Boolean(bkPath) && bkPath.replace(/\\/g, '/').includes('/backups/blocked-secret-')
+        && existsSync(bkPath) && readFileSync(bkPath, 'utf8') === 'secret-ish content for backup test\n'
+        && !existsSync(victim),
+        `rc=${rBk.status} bk=${bkPath} err=${String(rBk.stderr).slice(-200)}`)
+    }
+  } finally {
+    rmSync(st42, { recursive: true, force: true })
+  }
+}
+
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)
