@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.10.0](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.1...v0.10.0) (2027-01-01)
+
+
+### Features
+
+* **sync:** AGENTS.md 支持 macOS 与 Windows 专属规则分区共存供 Agent 按平台读取 ([9348e02](https://github.com/huanyu-a/dsh-profile-config-sync/commit/9348e02b40ccd3e6659c97e497f56e635ca3ecde)), closes [#33](https://github.com/huanyu-a/dsh-profile-config-sync/issues/33)
+* **sync:** 云端单份共享备份与跨平台移植、AGENTS.md 显式合并并适配 DSH 0.3.0-rc.5 ([be15dfa](https://github.com/huanyu-a/dsh-profile-config-sync/commit/be15dfabdaeecdabbeff95a426b8b26f6a18fec6))
+
+
+### Bug Fixes
+
+* **sync:** pull 机器段合并保留本机独有 insert 子项并显式报告非 insert 移除项 ([caa9095](https://github.com/huanyu-a/dsh-profile-config-sync/commit/caa9095781123afb08498d377ae4b87279debd5f)), closes [#40](https://github.com/huanyu-a/dsh-profile-config-sync/issues/40)
+* **sync:** 修复 prompt-commit 哈希防过期与写回遮蔽及跨平台共享根提示翻译 ([275781f](https://github.com/huanyu-a/dsh-profile-config-sync/commit/275781f59ac0dd93f084dff612e8acee4b23a80f)), closes [#37](https://github.com/huanyu-a/dsh-profile-config-sync/issues/37)
+* **sync:** 凭据门禁补齐源码扩展名豁免并覆盖全部仓库执行体模块 ([86d52c4](https://github.com/huanyu-a/dsh-profile-config-sync/commit/86d52c4c6ddaf1c1cd217f79b32b5a6f5898e6a4)), closes [#38](https://github.com/huanyu-a/dsh-profile-config-sync/issues/38)
+* **sync:** 加固提交凭据门禁、空默认分支推送与合并/恢复摘要准确性 ([7da415c](https://github.com/huanyu-a/dsh-profile-config-sync/commit/7da415c1b4e1a1a752b2aec98a3c5c527dd53773))
+* **sync:** 提示词共享根优先并清理旧分区残留、修复 0 字节误判与锁文件排除 ([47b9d82](https://github.com/huanyu-a/dsh-profile-config-sync/commit/47b9d822147d6b50ba5ee8f5133caea6e94f0d64)), closes [#33](https://github.com/huanyu-a/dsh-profile-config-sync/issues/33)
+* **sync:** 提示词分区共存、迁移安全清理、凭据门禁与 patch insert 保留的集成修复 ([f0be1f1](https://github.com/huanyu-a/dsh-profile-config-sync/commit/f0be1f164ed6afe5b3b8ede6381c3a1972ea0f87))
+* **sync:** 提示词平台段被云端替换时显式告警并并入旧分区遗留提示 ([c66c4fc](https://github.com/huanyu-a/dsh-profile-config-sync/commit/c66c4fcde549febfcba3f6349b3edb356d66234a)), closes [#33](https://github.com/huanyu-a/dsh-profile-config-sync/issues/33)
+* **webdav:** 迁移清理与删除队列分离并在上传回读验证后按内容等价清理 ([1b101a4](https://github.com/huanyu-a/dsh-profile-config-sync/commit/1b101a41287dcb5ea4dc596bd9e3c1a55b886561)), closes [#39](https://github.com/huanyu-a/dsh-profile-config-sync/issues/39)
+* **webdav:** 阻止 .conflict 镜像留底上传并自动清理归档 ([c5b8c20](https://github.com/huanyu-a/dsh-profile-config-sync/commit/c5b8c20592509c5b4ef840b096fa07622110238d)), closes [#33](https://github.com/huanyu-a/dsh-profile-config-sync/issues/33)
+
 ## [0.9.1](https://github.com/huanyu-a/dsh-profile-config-sync/compare/v0.9.0...v0.9.1) (2026-12-16)
 
 
