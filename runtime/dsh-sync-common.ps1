@@ -758,6 +758,37 @@ function Get-ActiveRuntimeSecrets([string]$DshHomeHint = '') {
   return $script:ActiveSecretCache
 }
 
+$SyncConfigCommentExts = @('.yml', '.yaml', '.json', '.jsonc')
+
+# 去掉 YAML/JSONC 的整行与行尾注释（仅注释，不碰引号内文本）。与 JS stripConfigComments 对齐。
+# 仅用于 SECRET_MARKERS 字段名扫描；真实 token/PEM/运行时密钥仍对原始全文检测。
+function Remove-ConfigComments([string]$Text) {
+  $dq = [char]34; $sq = [char]39; $bs = [char]92; $hash = [char]35; $slash = [char]47
+  $lines = ([string]$Text) -split "`r?`n"
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($line in $lines) {
+    $sb = New-Object System.Text.StringBuilder
+    $quote = [char]0
+    $n = $line.Length
+    for ($i = 0; $i -lt $n; $i++) {
+      $ch = $line[$i]
+      if ($quote -ne [char]0) {
+        [void]$sb.Append($ch)
+        if ($ch -eq $bs -and $quote -eq $dq -and ($i + 1) -lt $n) { $i++; [void]$sb.Append($line[$i]); continue }
+        if ($ch -eq $quote) { $quote = [char]0 }
+        continue
+      }
+      if ($ch -eq $dq -or $ch -eq $sq) { $quote = $ch; [void]$sb.Append($ch); continue }
+      $prevOk = ($i -eq 0) -or [char]::IsWhiteSpace($line[$i - 1])
+      if ($ch -eq $hash -and $prevOk) { break }
+      if ($ch -eq $slash -and ($i + 1) -lt $n -and $line[$i + 1] -eq $slash -and $prevOk) { break }
+      [void]$sb.Append($ch)
+    }
+    [void]$out.Add($sb.ToString())
+  }
+  return ($out -join "`n")
+}
+
 function Test-SyncExtraSecret([string]$file, [string]$DshHomeHint = '') {
   try {
     if (Test-PrivateSecretFileName $file) { return $true }
@@ -796,8 +827,21 @@ function Test-SyncExtraSecret([string]$file, [string]$DshHomeHint = '') {
     # 与 JS looksSecretFile 对齐：源码扩展名跳过 SECRET_MARKERS 字段名子串扫描，上面的真实凭据检查不豁免。
     $ext = [IO.Path]::GetExtension($file).ToLowerInvariant()
     if ($SyncExtraCodeExts -contains $ext) { return $false }
-    $text = $rawText.ToLowerInvariant()
-    foreach ($m in $SyncExtraSecretMarkers) { if ($text.Contains($m)) { return $true } }
+    # issue #42：可注释配置文件先剥离 # / // 注释再做「字段名/Bearer」标记扫描；
+    # 上面的 GitHub token / PEM / 运行时密钥检测仍对原始全文进行，不受注释剥离影响。
+    $scanText = $rawText
+    if ($SyncConfigCommentExts -contains $ext) { $scanText = Remove-ConfigComments $rawText }
+    $text = $scanText.ToLowerInvariant()
+    foreach ($m in $SyncExtraSecretMarkers) {
+      if ($m -eq 'authorization: bearer') { continue }
+      if ($text.Contains($m)) { return $true }
+    }
+    # authorization: bearer 只在其后跟的是像真实令牌的串时才算凭据，<占位符>/中文说明不算。
+    $rxBearer = [regex]'(?i)authorization\s*:\s*bearer\s+([^\s''"]+)'
+    foreach ($mm in $rxBearer.Matches($scanText)) {
+      $tok = ([string]$mm.Groups[1].Value) -replace '[\),.;]+$', ''
+      if ($tok -match '^[A-Za-z0-9._~+/\-]{8,}$' -and $tok -notmatch '^[<{%]') { return $true }
+    }
     return $false
   } catch {
     # 读不了 = 判不了。旧写法 catch 里 return $false，等于「读不了就放行」：超长路径、被独占、

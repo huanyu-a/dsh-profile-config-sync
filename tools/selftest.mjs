@@ -5750,5 +5750,147 @@ Write-Output ("HITS=" + $script:transHits)`
   }
 }
 
+
+// ── issue #42：注释占位文字不误判凭据 + authorization: bearer 真实令牌仍拦 + 门禁拦截文件留底 ──
+{
+  const st42 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss42-'))
+  try {
+    const rules42 = await import(pathToFileURL(join(TEST_RUNTIME_ROOT, 'runtime', 'extra-rules.mjs')).href)
+    const yamlCommentPlaceholder = [
+      'providers:',
+      '  yuanbao:',
+      '    #   鉴权      Authorization: Bearer <元宝搜索控制台 API Key>',
+      '    endpoint: https://example.test/v1',
+      '',
+    ].join('\n')
+    const yamlRealBearer = 'headers:\n  Authorization: Bearer abcdefghijklmnop123456\n'
+    const yamlRealTokenInComment = '# Authorization: Bearer abcdefghijklmnop123456\nname: x\n'
+    const yamlGhTokenInComment = '# token ghp_' + 'A'.repeat(36) + '\nname: x\n'
+    const yamlPassword = '{"password": "not-a-placeholder-value"}\n'
+    const yamlQuotedHash = 'note: "text # not a comment Authorization: Bearer abcdefghijklmnop"\n'
+
+    const f = (name, text) => { const p = join(st42, name); writeFileSync(p, text, 'utf8'); return p }
+    check('issue #42 JS looksSecretFile：YAML 注释里的 Authorization: Bearer <占位> 不再误判',
+      rules42.looksSecretFile(f('comment-placeholder.yml', yamlCommentPlaceholder), 'cordis.patch.yml') === false)
+    check('issue #42 JS looksSecretFile：未注释占位符不误判；未注释真实形态 Bearer 令牌仍拦',
+      rules42.looksSecretFile(f('bare-placeholder.yml', 'Authorization: Bearer <YOUR_TOKEN_HERE>\n'), 'a.yml') === false
+      && rules42.looksSecretFile(f('real-bearer.yml', yamlRealBearer), 'a.yml') === true)
+    check('issue #42 JS looksSecretFile：注释行不参与 Bearer 标记扫描（注释内普通串不拦）；但真实 ghp_ 令牌仍全文拦截',
+      rules42.looksSecretFile(f('real-bearer-comment.yml', yamlRealTokenInComment), 'a.yml') === false
+      && rules42.looksSecretFile(f('gh-in-comment.yml', yamlGhTokenInComment), 'a.yml') === true)
+    check('issue #42 JS looksSecretFile：password 字段与引号内文本仍按原规则处理',
+      rules42.looksSecretFile(f('password.json', yamlPassword), 'a.json') === true
+      && rules42.looksSecretFile(f('quoted-hash.yml', yamlQuotedHash), 'a.yml') === true)
+
+    const pwsh42 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh42 && (process.platform === 'win32' || existsSync(pwsh42))) {
+      const commonPath = join(TEST_RUNTIME_ROOT, 'runtime', 'dsh-sync-common.ps1').replace(/'/g, "''")
+      const cases = [
+        ['comment-placeholder.yml', yamlCommentPlaceholder, false],
+        ['bare-placeholder.yml', 'Authorization: Bearer <YOUR_TOKEN_HERE>\n', false],
+        ['real-bearer.yml', yamlRealBearer, true],
+        ['real-bearer-comment.yml', yamlRealTokenInComment, false],
+        ['gh-in-comment.yml', yamlGhTokenInComment, true],
+        ['password.json', yamlPassword, true],
+        ['quoted-hash.yml', yamlQuotedHash, true],
+      ]
+      const cmdParts = [`. '${commonPath}'`]
+      for (const [name, text, expected] of cases) {
+        const fp = join(st42, name)
+        writeFileSync(fp, text, 'utf8')
+        cmdParts.push(`$r = Test-SyncExtraSecret '${fp.replace(/'/g, "''")}'; if ($r -ne [bool]${expected ? '$true' : '$false'}) { Write-Output 'FAIL ${name}: ' + $r; exit 1 }`)
+      }
+      cmdParts.push(`'PS42_ALL_OK'`)
+      const r42 = spawnSync(pwsh42, ['-NoProfile', '-Command', cmdParts.join('\n')], { encoding: 'utf8', timeout: 30000 })
+      check('issue #42 真实 pwsh Test-SyncExtraSecret：注释占位不误判、真实令牌/Bearer/password 仍拦（与 JS 一致）',
+        r42.status === 0 && String(r42.stdout).includes('PS42_ALL_OK'), `stdout=${String(r42.stdout).slice(-400)} stderr=${String(r42.stderr).slice(-300)}`)
+
+      // Save-BlockedRepoFile 留底并移出仓库镜像
+      const syncSrc42 = readFileSync(join(TEST_RUNTIME_ROOT, 'runtime', 'sync.ps1'), 'utf8')
+      const fnStart = syncSrc42.indexOf('function Save-BlockedRepoFile')
+      const fnEnd = syncSrc42.indexOf('\n}\r\n', fnStart) >= 0 ? syncSrc42.indexOf('\n}\r\n', fnStart) + 3 : syncSrc42.indexOf('\n}\n', fnStart) + 3
+      const fnFile = join(st42, 'save-blocked-fn.ps1')
+      writeFileSync(fnFile, syncSrc42.slice(fnStart, fnEnd), 'utf8')
+      const repoDir = join(st42, 'repo-mirror')
+      mkdirSync(join(repoDir, 'profile'), { recursive: true })
+      const victim = join(repoDir, 'profile', 'cordis.patch.yml')
+      writeFileSync(victim, 'secret-ish content for backup test\n', 'utf8')
+      const homeDir = join(st42, 'home42')
+      mkdirSync(homeDir, { recursive: true })
+      const cmdBk = `$DshHome = '${homeDir.replace(/'/g, "''")}'; . '${fnFile.replace(/'/g, "''")}'; $r = Save-BlockedRepoFile '${victim.replace(/'/g, "''")}' 'profile/cordis.patch.yml' 'secret'; if (-not $r) { exit 1 }; Write-Output ('BK=' + $r)`
+      const rBk = spawnSync(pwsh42, ['-NoProfile', '-Command', cmdBk], { encoding: 'utf8', timeout: 30000 })
+      const mBk = /BK=(.*)/.exec(String(rBk.stdout || ''))
+      const bkPath = mBk ? mBk[1].trim() : ''
+      check('issue #42 真实 pwsh Save-BlockedRepoFile：命中文件从仓库镜像移出前先留底到 backups/blocked-secret-*，原文不丢',
+        rBk.status === 0 && Boolean(bkPath) && bkPath.replace(/\\/g, '/').includes('/backups/blocked-secret-')
+        && existsSync(bkPath) && readFileSync(bkPath, 'utf8') === 'secret-ish content for backup test\n'
+        && !existsSync(victim),
+        `rc=${rBk.status} bk=${bkPath} err=${String(rBk.stderr).slice(-200)}`)
+    }
+  } finally {
+    rmSync(st42, { recursive: true, force: true })
+  }
+}
+
+// ── issue #43：apply 只展开本次从仓库拷贝的 plugin-data 文件，不扫描本机 cache 里的本地文件/锁定 sqlite ──
+{
+  const st43 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss43-'))
+  let lockedSqlite = ''
+  try {
+    const pwsh43 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh43 && (process.platform === 'win32' || existsSync(pwsh43))) {
+      const fakeApp43 = join(st43, 'FakeApp')
+      mkdirSync(join(fakeApp43, 'resources', 'app'), { recursive: true })
+      mkdirSync(join(fakeApp43, 'Contents', 'Resources', 'app'), { recursive: true })
+      writeFileSync(join(fakeApp43, 'resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue43' }))
+      writeFileSync(join(fakeApp43, 'Contents', 'Resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue43' }))
+
+      const home43 = join(st43, 'ps-home'), prof43 = join(home43, 'profiles', 'desktop'), repo43 = join(st43, 'ps-repo')
+      mkdirSync(prof43, { recursive: true })
+      writeFileSync(join(prof43, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      mkdirSync(join(repo43, 'profile'), { recursive: true })
+      writeFileSync(join(repo43, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(repo43, 'profile', 'host-contract.json'), JSON.stringify({
+        appVersion: '9.9.9-issue43', electronVersion: '44.0.0', platforms: ['win32'],
+        os: 'win32', platformFamily: 'windows', arch: 'x64',
+      }))
+      mkdirSync(join(repo43, 'plugin-data', 'cache'), { recursive: true })
+      writeFileSync(join(repo43, 'plugin-data', 'manifest.json'), JSON.stringify({ version: 1, slots: [{ id: 'cache', src: '{{DSH_HOME}}/cache', files: 1, bytes: 30 }] }))
+      writeFileSync(join(repo43, 'plugin-data', 'cache', 'from-repo.txt'), 'repo-token={{DSH_HOME}}/expanded\n', 'utf8')
+
+      // 本机 cache 里的非仓库文件：一个含占位符字面量（旧代码会顺手改它），一个被 DSH 占用的 sqlite（旧代码读它会抛异常）
+      mkdirSync(join(home43, 'cache', 'session-search'), { recursive: true })
+      const localOnlyPath = join(home43, 'cache', 'local-only.txt')
+      writeFileSync(localOnlyPath, 'local-literal={{DSH_HOME}}/must-stay-literal\n', 'utf8')
+      lockedSqlite = join(home43, 'cache', 'session-search', 'a37f283594e9d249.sqlite')
+      writeFileSync(lockedSqlite, Buffer.from('SQLite format 3\0fake-locked-bytes', 'latin1'))
+      chmodSync(lockedSqlite, 0o000)
+
+      writeFileSync(join(home43, 'config-sync-scope.json'), JSON.stringify({ groups: { 'local-plugins': { enabled: false } } }), 'utf8')
+      const appPs43 = join(TEST_RUNTIME_ROOT, 'runtime', 'apply.ps1')
+      const args43 = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', appPs43, '-RepoRoot', repo43, '-DshHome', home43, '-ProfileName', 'desktop', '-AppRoot', fakeApp43, '-WorkspaceHome', join(st43, 'ps-ws'), '-SkipInstall', '-Force']
+      const env43 = { ...process.env, USERPROFILE: home43, HOME: home43 }
+      const r43 = spawnSync(pwsh43, args43, { env: env43, encoding: 'utf8', timeout: 90000 })
+      const out43 = String(r43.stdout || '') + '\n' + String(r43.stderr || '')
+      const fromRepo43 = readFileSync(join(home43, 'cache', 'from-repo.txt'), 'utf8')
+      const localOnly43 = readFileSync(localOnlyPath, 'utf8')
+      check('issue #43 真实 pwsh apply.ps1：只展开仓库拷贝的 plugin-data 文件，不触碰本机 cache 本地文件与锁定 sqlite，退出码 0',
+        r43.status === 0
+        && fromRepo43.includes('repo-token=') && !fromRepo43.includes('{{DSH_HOME}}')
+        && localOnly43 === 'local-literal={{DSH_HOME}}/must-stay-literal\n'
+        && existsSync(lockedSqlite)
+        && !out43.includes('ReadAllBytes') && !out43.includes('being used by another process'),
+        `rc=${r43.status} fromRepo=${JSON.stringify(fromRepo43)} localOnly=${JSON.stringify(localOnly43)} tail=${out43.slice(-700)}`)
+    }
+  } finally {
+    if (lockedSqlite && existsSync(lockedSqlite)) { try { chmodSync(lockedSqlite, 0o644) } catch { } }
+    rmSync(st43, { recursive: true, force: true })
+  }
+}
+
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)

@@ -149,6 +149,20 @@ function Write-SyncState([string]$Mode) {
 # 直接 commit 只会报 "Author identity unknown"，而 commit 的输出被 Out-Null 吞掉，
 # 用户只看到「git commit 失败」，完全查不出原因（真实踩过）。
 # 所以提交前先补仓库级身份：优先沿用已有配置，缺失才补一个能认出来的默认值。
+function Save-BlockedRepoFile([string]$FullPath, [string]$RelPath, [string]$Kind) {
+  # 门禁命中后不直接丢弃仓库镜像副本：先复制到 backups\blocked-<kind>-<stamp>\<rel> 留底，再从镜像移除（绝不上传）。
+  if (-not $script:BlockedRepoStamp) { $script:BlockedRepoStamp = Get-Date -Format 'yyyyMMdd-HHmmss' }
+  $bkRoot = Join-Path (Join-Path $DshHome 'backups') ('blocked-' + $Kind + '-' + $script:BlockedRepoStamp)
+  $bk = Join-Path $bkRoot ([string]$RelPath)
+  try {
+    $parent = Split-Path -Parent $bk
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+    Copy-Item -LiteralPath $FullPath -Destination $bk -Force
+    Remove-Item -LiteralPath $FullPath -Force -ErrorAction SilentlyContinue
+    return $bk
+  } catch { return '' }
+}
+
 function Initialize-CommitIdentity {
   $name = (Get-GitText 'config user.name').Text
   $mail = (Get-GitText 'config user.email').Text
@@ -869,11 +883,11 @@ if ($Action -eq 'push') {
       if (-not $rel -or $rel -like '.git\*' -or $rel -like '.git/*' -or ($runtimeSelf -contains $relPosix)) { return }
       if (Test-BlockedProfilePath $rel) {
         # 浏览器剖面 / 凭据库：与凭据不是一回事，措辞必须分开（否则用户会去查令牌）
-        Warn ("安全拦截：发现浏览器剖面 / 凭据库文件（含登录态），已从仓库剔除（绝不上传）：$rel")
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        $bkHit = Save-BlockedRepoFile $_.FullName $rel 'profile'
+        Warn ("安全拦截：发现浏览器剖面 / 凭据库文件（含登录态），已从仓库剔除（绝不上传）：$rel" + $(if ($bkHit) { "（镜像副本已留底到 $bkHit）" } else { '' }))
       } elseif (Test-SyncExtraSecret $_.FullName $DshHome) {
-        Warn ("安全拦截：发现含令牌或本机私有凭据的文件，已从仓库剔除（绝不上传）：$rel")
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        $bkHit = Save-BlockedRepoFile $_.FullName $rel 'secret'
+        Warn ("安全拦截：发现含令牌或本机私有凭据的文件，已从仓库剔除（绝不上传）：$rel" + $(if ($bkHit) { "（镜像副本已留底到 $bkHit）" } else { '' }))
       }
     }
     Say ""

@@ -199,6 +199,50 @@ export const CODE_EXTS = new Set([
   '.c', '.h', '.cpp', '.bat', '.cmd', '.sql', '.proto',
 ])
 
+/** 可注释配置文件扩展名：只在这些文件上剥离 # / // 注释后再做「字段名/Bearer」标记扫描。 */
+export const CONFIG_COMMENT_EXTS = new Set(['.yml', '.yaml', '.json', '.jsonc'])
+
+/**
+ * 去掉 YAML/JSONC 的整行与行尾注释（仅注释，不碰引号内文本）。
+ * 用途仅限 SECRET_MARKERS 字段名扫描：真实 GitHub token / PEM / 运行时密钥仍对原始全文检测，
+ * 防止「# Authorization: Bearer <占位说明>」这类注释文字被误判成凭据（issue #42）。
+ */
+export function stripConfigComments(text) {
+  const dq = '"', sq = "'", bs = '\\'
+  const out = []
+  for (const line of String(text || '').split(/\r?\n/)) {
+    let res = ''
+    let quote = ''
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]
+      if (quote) {
+        res += ch
+        if (ch === bs && quote === dq && i + 1 < line.length) { res += line[++i]; continue }
+        if (ch === quote) quote = ''
+        continue
+      }
+      if (ch === dq || ch === sq) { quote = ch; res += ch; continue }
+      const prevOk = i === 0 || /\s/.test(line[i - 1])
+      if (ch === '#' && prevOk) break
+      if (ch === '/' && line[i + 1] === '/' && prevOk) break
+      res += ch
+    }
+    out.push(res)
+  }
+  return out.join('\n')
+}
+
+/** authorization: bearer 后面必须是像真实令牌的串（不是 <占位符>/中文说明），才判为凭据。 */
+export function hasBearerTokenMarker(text) {
+  const re = /authorization\s*:\s*bearer\s+([^\s'"]+)/gi
+  let m
+  while ((m = re.exec(String(text || ''))) !== null) {
+    const tok = String(m[1]).replace(/[),.;]+$/, '')
+    if (/^[A-Za-z0-9._~+\/-]{8,}$/.test(tok) && !/^[<{%]/.test(tok)) return true
+  }
+  return false
+}
+
 export function looksPrivateName(relOrPath) {
   const leaf = String(relOrPath || '').split(/[\\/]/).pop() || ''
   if (!leaf) return false
@@ -237,8 +281,10 @@ export function looksSecretFile(full, relOrPath) {
     const leaf = String(relOrPath || full).split(/[\\/]/).pop() || ''
     const ext = leaf.includes('.') ? leaf.slice(leaf.lastIndexOf('.')).toLowerCase() : ''
     if (CODE_EXTS.has(ext)) return false
-    const lower = raw.toLowerCase()
-    return SECRET_MARKERS.some((m) => lower.includes(m))
+    const scanText = CONFIG_COMMENT_EXTS.has(ext) ? stripConfigComments(raw) : raw
+    if (hasBearerTokenMarker(scanText)) return true
+    const lower = scanText.toLowerCase()
+    return SECRET_MARKERS.filter((m) => m !== 'authorization: bearer').some((m) => lower.includes(m))
   } catch {
     // 读不了 = 判不了 → 宁可跳过（调用方会记进未同步清单）
     return true

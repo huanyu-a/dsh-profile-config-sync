@@ -1394,20 +1394,40 @@ if (-not (Test-SyncGroupEnabled $Scope 'mnemon')) {
 # ---------- 7.6. 还原插件数据（plugin-data）与额外路径（extra） ----------
 # capture 时文本已经占位符化，写回前统一展开成本机路径；落盘前把目标侧旧文件留底，
 # 万一拉错了还能从 $BackupDir 里捞回来。
-function Expand-TokenTree([string]$dir, $roots) {
+function Expand-TokenTree([string]$dir, $roots, $onlyFiles = $null) {
+  # issue #43：只展开本次从仓库拷贝进来的文件（$onlyFiles），绝不递归扫描本机目标目录整棵树——
+  # plugin-data/cache 这类槽里可能有 DSH 运行期独占的 sqlite（不在仓库里），ReadAllBytes 会抛异常中断 apply。
   if (-not (Test-Path -LiteralPath $dir)) { return }
-  $binExt = @('.tgz', '.zip', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp', '.exe', '.dll', '.wasm', '.pdf', '.dat', '.woff', '.woff2', '.ttf', '.otf')
-  Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.Extension.ToLower() -in $binExt) { return }
-    $raw = Read-TextPreserveBom $_.FullName
-    if ($raw -match '\{\{(APP_ROOT|DSH_HOME|WORKSPACE_HOME|ROOT:[A-Za-z0-9_.\-]+)\}\}') {
-      Write-TextPreserveBom $_.FullName (Expand-TokenText $raw $roots)
+  $binExt = @('.tgz', '.zip', '.png', '.jpg', '.jpeg', '.gif', '.ico', '.bmp', '.webp', '.exe', '.dll', '.wasm', '.pdf', '.dat', '.woff', '.woff2', '.ttf', '.otf',
+    '.sqlite', '.sqlite3', '.sqlite-shm', '.sqlite-wal', '.sqlite-journal', '.db', '.db3', '.db-shm', '.db-wal', '.db-journal', '.zst')
+  $items = New-Object System.Collections.ArrayList
+  if ($null -ne $onlyFiles) {
+    foreach ($f in @($onlyFiles)) {
+      if (-not $f) { continue }
+      try {
+        if (Test-Path -LiteralPath ([string]$f) -PathType Leaf) { [void]$items.Add((Get-Item -LiteralPath ([string]$f) -Force)) }
+      } catch { }
+    }
+  } else {
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue)) { [void]$items.Add($f) }
+  }
+  foreach ($f in $items) {
+    try {
+      if ($f.Extension.ToLowerInvariant() -in $binExt) { continue }
+      $raw = Read-TextPreserveBom $f.FullName
+      if ($raw -match '\{\{(APP_ROOT|DSH_HOME|WORKSPACE_HOME|ROOT:[A-Za-z0-9_.\-]+)\}\}') {
+        Write-TextPreserveBom $f.FullName (Expand-TokenText $raw $roots)
+      }
+    } catch {
+      # 单个文件被占用/无权限/写失败不应终止整次 apply：跳过并明确提示
+      Warn ("跳过无法展开占位符的文件（可能被占用或无读取权限）：" + $f.FullName + " — " + $_.Exception.Message)
     }
   }
 }
 
-function Copy-TreeInto([string]$srcRoot, [string]$dstRoot, [string]$backupRoot) {
+function Copy-TreeInto([string]$srcRoot, [string]$dstRoot, [string]$backupRoot, $WrittenList = $null) {
   # 逐文件合并：目标已有同名文件先备份到 backupRoot，再覆盖（-Recurse 到已存在目录会套娃，所以不用它）
+  # $WrittenList 收集本次实际写入的完整目标路径，供 Expand-TokenTree 只展开这些文件（issue #43）。
   $n = 0
   if (-not (Test-Path -LiteralPath $srcRoot)) { return 0 }
   Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
@@ -1423,6 +1443,7 @@ function Copy-TreeInto([string]$srcRoot, [string]$dstRoot, [string]$backupRoot) 
       Copy-Item -LiteralPath $dst -Destination $bk -Force
     }
     Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+    if ($null -ne $WrittenList) { [void]$WrittenList.Add($dst) }
     $n++
   }
   return $n
@@ -1452,8 +1473,9 @@ if (-not (Test-SyncGroupEnabled $Scope 'plugin-data')) {
       if (-not $dst) { continue }
       if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
       $bk = Join-Path $BackupDir ('plugin-data-' + $slot.id)
-      $n = Copy-TreeInto $slotSrc $dst $bk
-      Expand-TokenTree $dst $pdRoots
+      $writtenPd = New-Object System.Collections.ArrayList
+      $n = Copy-TreeInto $slotSrc $dst $bk $writtenPd
+      Expand-TokenTree $dst $pdRoots $writtenPd
       $pdDone++
       Ok ('已还原插件数据 ' + $slot.id + '：' + $n + ' 个文件 → ' + $dst)
     }
@@ -1483,8 +1505,9 @@ if (-not (Test-SyncGroupEnabled $Scope 'extra')) {
         if (-not (Test-Path -LiteralPath $itemSrc)) { continue }
         if (-not (Test-Path -LiteralPath $dst)) { New-Item -ItemType Directory -Path $dst -Force | Out-Null }
         $bk = Join-Path $BackupDir ('extra-' + $it.id)
-        $n = Copy-TreeInto $itemSrc $dst $bk
-        Expand-TokenTree $dst $pdRoots
+        $writtenEx = New-Object System.Collections.ArrayList
+        $n = Copy-TreeInto $itemSrc $dst $bk $writtenEx
+        Expand-TokenTree $dst $pdRoots $writtenEx
         Ok ('已还原额外路径 ' + $it.id + '：' + $n + ' 个文件 → ' + $dst)
       } else {
         $leaf = Split-Path -Leaf ([string]$it.src)
