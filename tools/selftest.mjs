@@ -5750,5 +5750,64 @@ Write-Output ("HITS=" + $script:transHits)`
   }
 }
 
+
+// ── issue #43：apply 只展开本次从仓库拷贝的 plugin-data 文件，不扫描本机 cache 里的本地文件/锁定 sqlite ──
+{
+  const st43 = mkdtempSync(join(tmpdir(), 'cfg-sync-iss43-'))
+  let lockedSqlite = ''
+  try {
+    const pwsh43 = process.platform !== 'win32'
+      ? join(process.env.HOME || tmpdir(), 'Documents', 'deepseek-harness', 'default-workspace', 'tmp', 'pwsh', 'pkg', 'pwsh')
+      : 'pwsh'
+    if (pwsh43 && (process.platform === 'win32' || existsSync(pwsh43))) {
+      const fakeApp43 = join(st43, 'FakeApp')
+      mkdirSync(join(fakeApp43, 'resources', 'app'), { recursive: true })
+      mkdirSync(join(fakeApp43, 'Contents', 'Resources', 'app'), { recursive: true })
+      writeFileSync(join(fakeApp43, 'resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue43' }))
+      writeFileSync(join(fakeApp43, 'Contents', 'Resources', 'app', 'package.json'), JSON.stringify({ version: '9.9.9-issue43' }))
+
+      const home43 = join(st43, 'ps-home'), prof43 = join(home43, 'profiles', 'desktop'), repo43 = join(st43, 'ps-repo')
+      mkdirSync(prof43, { recursive: true })
+      writeFileSync(join(prof43, 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      mkdirSync(join(repo43, 'profile'), { recursive: true })
+      writeFileSync(join(repo43, 'profile', 'package.json'), JSON.stringify({ name: 'dsh-profile-desktop', dependencies: {} }))
+      writeFileSync(join(repo43, 'profile', 'host-contract.json'), JSON.stringify({
+        appVersion: '9.9.9-issue43', electronVersion: '44.0.0', platforms: ['win32'],
+        os: 'win32', platformFamily: 'windows', arch: 'x64',
+      }))
+      mkdirSync(join(repo43, 'plugin-data', 'cache'), { recursive: true })
+      writeFileSync(join(repo43, 'plugin-data', 'manifest.json'), JSON.stringify({ version: 1, slots: [{ id: 'cache', src: '{{DSH_HOME}}/cache', files: 1, bytes: 30 }] }))
+      writeFileSync(join(repo43, 'plugin-data', 'cache', 'from-repo.txt'), 'repo-token={{DSH_HOME}}/expanded\n', 'utf8')
+
+      // 本机 cache 里的非仓库文件：一个含占位符字面量（旧代码会顺手改它），一个被 DSH 占用的 sqlite（旧代码读它会抛异常）
+      mkdirSync(join(home43, 'cache', 'session-search'), { recursive: true })
+      const localOnlyPath = join(home43, 'cache', 'local-only.txt')
+      writeFileSync(localOnlyPath, 'local-literal={{DSH_HOME}}/must-stay-literal\n', 'utf8')
+      lockedSqlite = join(home43, 'cache', 'session-search', 'a37f283594e9d249.sqlite')
+      writeFileSync(lockedSqlite, Buffer.from('SQLite format 3\0fake-locked-bytes', 'latin1'))
+      chmodSync(lockedSqlite, 0o000)
+
+      writeFileSync(join(home43, 'config-sync-scope.json'), JSON.stringify({ groups: { 'local-plugins': { enabled: false } } }), 'utf8')
+      const appPs43 = join(TEST_RUNTIME_ROOT, 'runtime', 'apply.ps1')
+      const args43 = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', appPs43, '-RepoRoot', repo43, '-DshHome', home43, '-ProfileName', 'desktop', '-AppRoot', fakeApp43, '-WorkspaceHome', join(st43, 'ps-ws'), '-SkipInstall', '-Force']
+      const env43 = { ...process.env, USERPROFILE: home43, HOME: home43 }
+      const r43 = spawnSync(pwsh43, args43, { env: env43, encoding: 'utf8', timeout: 90000 })
+      const out43 = String(r43.stdout || '') + '\n' + String(r43.stderr || '')
+      const fromRepo43 = readFileSync(join(home43, 'cache', 'from-repo.txt'), 'utf8')
+      const localOnly43 = readFileSync(localOnlyPath, 'utf8')
+      check('issue #43 真实 pwsh apply.ps1：只展开仓库拷贝的 plugin-data 文件，不触碰本机 cache 本地文件与锁定 sqlite，退出码 0',
+        r43.status === 0
+        && fromRepo43.includes('repo-token=') && !fromRepo43.includes('{{DSH_HOME}}')
+        && localOnly43 === 'local-literal={{DSH_HOME}}/must-stay-literal\n'
+        && existsSync(lockedSqlite)
+        && !out43.includes('ReadAllBytes') && !out43.includes('being used by another process'),
+        `rc=${r43.status} fromRepo=${JSON.stringify(fromRepo43)} localOnly=${JSON.stringify(localOnly43)} tail=${out43.slice(-700)}`)
+    }
+  } finally {
+    if (lockedSqlite && existsSync(lockedSqlite)) { try { chmodSync(lockedSqlite, 0o644) } catch { } }
+    rmSync(st43, { recursive: true, force: true })
+  }
+}
+
 try { restoreOrigin() } catch { /* 还原失败不该改变自检结论 */ }
 process.exit(failures === 0 ? 0 : 1)
