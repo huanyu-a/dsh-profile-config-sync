@@ -31,7 +31,8 @@ import {
 import { buildContract, checkContract, contractText, profileSnapshot } from './contract.mjs'
 import { listMachines, localMachineInfo, writeMachineInfo } from './machines.mjs'
 import {
-  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, deletePrefixes,
+  downloadRepo, isSecureUrl, normalizeWebdav, testConnection, uploadRepo, webdavActive, purgeForbiddenFromCloud, purgeStaleLocksFromCloud, purgeConflictBackupsFromCloud, archiveLocalConflictBackups, deletePrefixes,
+  addMigrationCleanup, processMigrationCleanup, writeCloudDeletePrefixes,
   PRIVATE_KEY_BODY_RE, SSH_KEY_NAME_RE,
 } from './webdav.mjs'
 import { applyConversations, captureConversations, conversationPendingRoots, resolveGuardScript } from './conversations.mjs'
@@ -39,6 +40,7 @@ import { extraSkipReason, listPluginDataSlots, looksSecretFile, readExtraConfig 
 import { SETTINGS_SOURCES, settingsSourcePath, zeroVolatileFields } from './settings-sources.mjs'
 import { zipBuild, zipExtract } from './zip.mjs'
 import { portPackageJson, portWorkspaceRegistry, portAgentsMd, translatePortableText, translateWinPath, readPortConfig, portContext, hasWindowsPathMarkers, isValidDepName } from './porting.mjs'
+import { mergePromptForCapture, mergePromptForApply, getPromptOverwrittenSections, promptSectionShortLabel, inferPromptSourcePlatform } from './prompt-merge.mjs'
 
 /** 占位符：仓库里存这些，落地时展开成本机路径。 */
 export const TOKENS = {
@@ -871,14 +873,18 @@ export function splitPatchEntries(text) {
   const entries = []
   let cur = null
   for (const line of lines) {
-    const m = /^- id:\s*(.+?)\s*$/.exec(line)
-    if (m) {
-      if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
-      cur = { id: m[1], lines: [line] }
+    // 顶层列表项（列首 "- "）都是独立 patch 块：既包括 - id: 覆盖项，也包括 - insert: 追加块。
+    // 缩进的子行（如 insert 下 4 空格的 - id:、config 下更深缩进的 - id:）绝不作边界。
+    if (/^-\s/.test(line)) {
+      if (cur) entries.push({ id: cur.id, kind: cur.kind, text: cur.lines.join('\n').replace(/\s+$/, '') })
+      const m = /^- id:\s*(.+?)\s*$/.exec(line)
+      const id = m ? m[1] : ''
+      const kind = id ? 'row' : (/^-\s*insert\s*:/.test(line) ? 'insert' : 'other')
+      cur = { id, kind, lines: [line] }
     } else if (cur) cur.lines.push(line)
     else preamble.push(line)
   }
-  if (cur) entries.push({ id: cur.id, text: cur.lines.join('\n').replace(/\s+$/, '') })
+  if (cur) entries.push({ id: cur.id, kind: cur.kind, text: cur.lines.join('\n').replace(/\s+$/, '') })
   return { preamble: preamble.join('\n'), entries }
 }
 
@@ -902,6 +908,106 @@ export function composePatch(preamble, machineEntries, sharedText) {
 }
 
 /**
+ * 解析一个顶层 `- insert:` 块的直接子条目（按最小缩进识别直接行，更深缩进的 config 列表不被切开）。
+ */
+export function parseInsertBlockRows(blockText) {
+  const lines = String(blockText || '').replace(/\r\n/g, '\n').split('\n')
+  let minIndent = Infinity
+  for (const l of lines) {
+    const m = /^(\s+)-\s+/.exec(l)
+    if (m) minIndent = Math.min(minIndent, m[1].length)
+  }
+  if (!Number.isFinite(minIndent)) return { headerText: String(blockText || '').replace(/\s+$/, ''), rows: [] }
+  const header = []
+  const rowsLines = []
+  let cur = null
+  let seenRow = false
+  for (const l of lines) {
+    const m = /^(\s*)-\s+/.exec(l)
+    if (m && m[1].length === minIndent) {
+      seenRow = true
+      cur = [l]
+      rowsLines.push(cur)
+    } else if (!seenRow) header.push(l)
+    else if (cur) cur.push(l)
+  }
+  const idRe = new RegExp('^ {' + (minIndent + 2) + '}id:\\s*(.+?)\\s*$')
+  const rows = []
+  for (const ls of rowsLines) {
+    const text = ls.join('\n').replace(/\s+$/, '')
+    let id = ''
+    const m0 = /^\s*-\s*id:\s*(.+?)\s*$/.exec(ls[0] || '')
+    if (m0) id = m0[1]
+    else {
+      for (const sub of ls.slice(1)) {
+        const ms = idRe.exec(sub)
+        if (ms) { id = ms[1]; break }
+      }
+    }
+    const key = id ? `id:${id}` : `txt:${text.replace(/\s+/g, ' ').trim()}`
+    rows.push({ id, text, key })
+  }
+  return { headerText: header.join('\n').replace(/\s+$/, ''), rows }
+}
+
+/**
+ * 普通 apply 分支的机器段合并（issue #40）：
+ * - 共享模型段照旧整份覆盖本机模型段（不做并集）；
+ * - 普通 `- id:` 机器覆盖项仍以仓库为准，但会被替换掉的**本机独有非 insert 条目**以 id 清单返回显式告警；
+ * - **纯增量 `- insert:` 块里的本机独有子条目（如 MCP 定义）按子条目 id 默认保留不丢**（去重且幂等）。
+ */
+export function mergeMachinePatchForApply({ repoPatch = '', localPatch = '', sharedModels = '' } = {}) {
+  const rp = partitionPatch(repoPatch)
+  const lp = partitionPatch(localPatch)
+  const sharedText = String(sharedModels || '').trim() ? String(sharedModels) : rp.shared.map((e) => e.text).join('\n\n')
+  const repoInsertKeys = new Set()
+  for (const b of rp.machine) {
+    if (b.kind === 'insert') for (const r of parseInsertBlockRows(b.text).rows) repoInsertKeys.add(r.key)
+  }
+  const repoBlockNorms = new Set(rp.machine.map((b) => String(b.text || '').replace(/\s+/g, ' ').trim()))
+  const repoMachineIds = new Set(rp.machine.filter((b) => b.id).map((b) => b.id))
+
+  const mergedMachine = rp.machine.map((b) => ({ id: b.id, kind: b.kind, text: b.text }))
+  const seenKeptKeys = new Set()
+  const keptInsertIds = []
+  let keptInsertCount = 0
+  const removedLocalIds = []
+  const seenRemovedIds = new Set()
+
+  for (const lb of lp.machine) {
+    if (lb.kind === 'insert') {
+      const p = parseInsertBlockRows(lb.text)
+      if (p.rows.length === 0) {
+        if (!repoBlockNorms.has(String(lb.text || '').replace(/\s+/g, ' ').trim())) {
+          mergedMachine.push({ id: '', kind: 'insert', text: lb.text })
+        }
+        continue
+      }
+      const keepRows = []
+      for (const r of p.rows) {
+        if (repoInsertKeys.has(r.key) || seenKeptKeys.has(r.key)) continue
+        seenKeptKeys.add(r.key)
+        keepRows.push(r)
+      }
+      if (keepRows.length) {
+        const body = keepRows.map((r) => r.text).join('\n')
+        const text = (p.headerText ? p.headerText + '\n' : '') + body
+        mergedMachine.push({ id: '', kind: 'insert', text })
+        keptInsertCount += keepRows.length
+        for (const r of keepRows) if (r.id) keptInsertIds.push(r.id)
+      }
+    } else if (lb.id && !repoMachineIds.has(lb.id)) {
+      if (!seenRemovedIds.has(lb.id)) {
+        seenRemovedIds.add(lb.id)
+        removedLocalIds.push(lb.id)
+      }
+    }
+  }
+  const text = composePatch(rp.preamble || lp.preamble, mergedMachine, sharedText).replace(/\r\n/g, '\n')
+  return { text, keptInsertCount, keptInsertIds, removedLocalIds }
+}
+
+/**
  * 跨平台拉取时合并 cordis.patch.yml：
  * - 以本机现有条目为底（保留本机独有的条目、无法移植的条目保留本机版本）；
  * - 另一套系统那份能通过路径翻译、且本机确实有对应内置/已安装插件的条目覆盖进来；
@@ -912,11 +1018,27 @@ export function mergeForeignPatch({ localPatch = '', foreignPatch = '', sharedMo
   const localParts = partitionPatch(localPatch)
   const foreignParts = partitionPatch(foreignPatch)
   const depsSet = new Set((depNames || []).map(String))
-  const localIds = new Set(localParts.machine.map((e) => e.id))
+  const localIds = new Set(localParts.machine.filter((e) => e.id).map((e) => e.id))
   const replaced = new Map()
   const appended = []
   const skippedEntries = []
+  const localInsertKeys = new Set()
+  for (const lb of localParts.machine) {
+    if (lb.kind === 'insert') for (const r of parseInsertBlockRows(lb.text).rows) localInsertKeys.add(r.key)
+  }
   for (const e of foreignParts.machine) {
+    if (!e.id) {
+      if (e.kind !== 'insert') continue
+      const fp = parseInsertBlockRows(e.text)
+      const addRows = fp.rows.filter((r) => !localInsertKeys.has(r.key))
+      for (const r of addRows) localInsertKeys.add(r.key)
+      if (addRows.length) {
+        const hdr = fp.headerText
+        const body = addRows.map((r) => r.text).join('\n')
+        appended.push((hdr ? hdr + '\n' : '') + body)
+      }
+      continue
+    }
     const tr = translatePortableText(e.text, ctx)
     const tokenMiss = missingTokens(tr.text)
     if (tr.misses.length || tokenMiss.length) {
@@ -1139,43 +1261,73 @@ function countFilesQuick(dir) {
  */
 function migrateLegacyLanes(repoRoot, dshHome, changed, skippedByScope, local, profileDir) {
   const removed = []
-  const cleanup = (rel) => {
+  const cleanup = (rel, opts = {}) => {
     const abs = join(repoRoot, fromRepoPath(rel))
     if (!existsSync(abs)) return
     try {
+      // 记录被迁移的精确文件清单与替换目标：推送只在上传并回读验证这些目标后删除这些精确文件，
+      // 并走独立迁移队列（不用 deleteCloud 用户队列，绝不在上传前删云端旧来源）。
+      let filesRel = [rel]
+      try { filesRel = walk(abs).map((f) => `${rel.replace(/\\/g, '/')}/${String(f.rel).replace(/\\/g, '/')}`) } catch { /* 单文件走默认 [rel] */ }
+      const st = statSync(abs)
+      if (st.isFile()) filesRel = [rel.replace(/\\/g, '/')]
       rmSync(abs, { recursive: true, force: true })
-      queueCloudDelete(dshHome, rel)
+      addMigrationCleanup(dshHome, {
+        rel: rel.replace(/\\/g, '/'),
+        kind: opts.kind || (filesRel.length > 1 ? 'dir' : 'file'),
+        lane: opts.lane || '',
+        targets: opts.targets || [],
+        files: filesRel,
+      })
       removed.push(rel)
     } catch { /* 删不掉的下次再迁移 */ }
   }
   try {
     // 只清理本平台旧分区：别的平台的新版分区可能是尚未拉取的最新数据，留给那台机器自己迁移。
     const ownLanes = LEGACY_LANES.includes(PLATFORM_LANE) ? [PLATFORM_LANE] : []
-    // 只有旧分区里的每个文件都能在本机当前配置（本次 capture 的来源）找到对应物时才删，
-    // 避免本地缺文件（如没有 cordis.patch.yml）时把云端旧分区里的唯一副本删掉。
-    const cleanupLaneDir = (laneRel, localHasFile) => {
+    const cleanupLaneDir = (laneRel, localHasFile, buildOpts) => {
       const abs = join(repoRoot, fromRepoPath(laneRel))
       if (!existsSync(abs)) return
       let files = []
       try { files = walk(abs) } catch { return }
       for (const f of files) if (!localHasFile(f.rel)) return
-      cleanup(laneRel)
+      cleanup(laneRel, buildOpts ? buildOpts(files) : {})
     }
     for (const lane of ownLanes) {
       if (existsSync(join(repoRoot, 'profile', 'package.json'))) {
         cleanupLaneDir(`profile/${lane}`, (rel) => rel === 'host-contract.json'
           ? isFile(join(repoRoot, 'profile', 'host-contract.json'))
-          : isFile(join(profileDir, fromRepoPath(rel))))
+          : isFile(join(profileDir, fromRepoPath(rel))),
+        (files) => ({
+          kind: 'dir',
+          targets: [...new Set(files.map((f) => `profile/${String(f.rel).replace(/\\/g, '/')}`))],
+        }))
       }
-      if (existsSync(join(repoRoot, 'prompt', 'AGENTS.md'))) {
-        cleanupLaneDir(`prompt/${lane}`, (rel) => isFile(join(dshHome, fromRepoPath(rel))))
+    }
+    // 共享根提示就绪（上方 capture 已把各平台旧分区提示并入空缺段）：把镜像里残留的各平台旧 prompt/<lane>/AGENTS.md
+    // 单文件清掉并入云端删除队列，避免留在本地镜像里下次 WebDAV upload 又传回云端。只删该文件，不动分区目录里其他文件。
+    const sharedPromptFile = join(repoRoot, 'prompt', 'AGENTS.md')
+    let sharedPromptReady = false
+    try { sharedPromptReady = isFile(sharedPromptFile) && readFileSync(sharedPromptFile, 'utf8').trim().length > 0 } catch { sharedPromptReady = false }
+    if (sharedPromptReady) {
+      for (const lane of ['darwin', 'win32', 'linux']) {
+        const relPromptLane = `prompt/${lane}/AGENTS.md`
+        const laneFileAbs = join(repoRoot, fromRepoPath(relPromptLane))
+        if (!isFile(laneFileAbs)) continue
+        cleanup(relPromptLane, { kind: 'prompt-lane', lane, targets: [`prompt/${relPromptLane.split('/').pop()}`] })
+        try {
+          const parentDir = dirname(laneFileAbs)
+          if (existsSync(parentDir) && readdirSync(parentDir).length === 0) rmSync(parentDir, { recursive: true, force: true })
+        } catch { /* 空目录清理失败可忽略 */ }
       }
     }
     for (const lane of ownLanes) {
       for (const id of LANED_SETTINGS) {
         const entry = SETTINGS_SOURCES.find((e) => e.id === id)
         const localSrc = entry ? settingsSourcePath(dshHome, profileDir, entry) : ''
-        if (localSrc && isFile(localSrc) && existsSync(join(repoRoot, 'settings', id))) cleanup(`settings/${lane}/${id}`)
+        if (localSrc && isFile(localSrc) && existsSync(join(repoRoot, 'settings', id))) {
+          cleanup(`settings/${lane}/${id}`, { kind: 'file', targets: [`settings/${id}`] })
+        }
       }
       try {
         const d = join(repoRoot, 'settings', lane)
@@ -1185,7 +1337,7 @@ function migrateLegacyLanes(repoRoot, dshHome, changed, skippedByScope, local, p
   } catch { /* 迁移失败不挡本次 capture */ }
   if (removed.length) {
     for (const rel of removed) changed.push(`${rel}（旧平台分区，已迁移到共享备份）`)
-    skippedByScope.push(`平台分区迁移：旧版分区已并入共享根布局并移除 ${removed.length} 项（${removed.slice(0, 3).join('、')}${removed.length > 3 ? ' 等' : ''}）；云端旧副本已入删除队列，下次推送清理`)
+    skippedByScope.push(`平台分区迁移：旧版分区已并入共享根布局并移除 ${removed.length} 项（${removed.slice(0, 3).join('、')}${removed.length > 3 ? ' 等' : ''}）；云端旧副本在推送上传并验证后清理`)
   }
 }
 
@@ -1194,6 +1346,15 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
   // 用「用户确认过的根」（config-sync-roots.json）：自选目录必须变成 {{ROOT:x}}，
   // 否则会把本机绝对路径原样带进仓库，换机后对方文件指向一个不存在的目录。
   const roots = readSyncRoots(local.dshHome, local)
+  // 读取写入契约前的旧仓库契约平台：未带分区标记的旧仓库提示按原产出平台归段，而不是误归本机平台。
+  let priorRepoContractOs = '', priorRepoContractFamily = ''
+  try {
+    const c = JSON.parse(readFileSync(join(repoRoot, 'profile', 'host-contract.json'), 'utf8').replace(/^\uFEFF/, ''))
+    if (c && typeof c === 'object') {
+      priorRepoContractOs = typeof c.os === 'string' ? c.os : ''
+      priorRepoContractFamily = typeof c.platformFamily === 'string' ? c.platformFamily : ''
+    }
+  } catch { /* 缺契约或损坏按未知处理 */ }
   const changed = []
   const errors = []
   let files = 0, bytes = 0
@@ -1333,8 +1494,47 @@ export function capture({ repoRoot, dshHome, appRoot, workspaceHome, profileName
     if (gatedItem('prompt', 'AGENTS.md')) {
       for (const rel of ['prompt/AGENTS.md', ...LEGACY_LANES.map((lane) => `prompt/${lane}/AGENTS.md`)]) skipScopedItem(scope, repoRoot, rel, skippedByScope, local.dshHome)
     }
-    // 全局提示也只保留一份共享副本；不同系统的路径在拉取时翻译。
-    else copy(join(local.dshHome, 'AGENTS.md'), 'prompt/AGENTS.md')
+    // 共享 AGENTS.md 按平台分区共存：推送只更新本机平台段（通用段在本机已结构化时同步），保留对方平台段。
+    else {
+      const srcPrompt = join(local.dshHome, 'AGENTS.md')
+      if (isFile(srcPrompt)) {
+        try {
+          const dstRel = 'prompt/AGENTS.md'
+          const dst = join(repoRoot, fromRepoPath(dstRel))
+          const rawLocal = readFileSync(srcPrompt, 'utf8')
+          if (hasSecretLeak('AGENTS.md', rawLocal)) {
+            skippedByScope.push('prompt/AGENTS.md: 含凭据/密钥特征，已跳过抓取（仓库已有副本未动）')
+          } else {
+            const localToken = toTokenText(rawLocal, roots).replace(/\r\n/g, '\n')
+            const repoExisting = isFile(dst) ? readFileSync(dst, 'utf8').replace(/^\uFEFF/, '') : ''
+            const localOs = local.os || PLATFORM_LANE
+            const repoPlat = inferPromptSourcePlatform(repoExisting, priorRepoContractOs, priorRepoContractFamily, localOs)
+            const legacyPrompts = {}
+            for (const lane of ['darwin', 'win32', 'linux']) {
+              const laneFile = join(repoRoot, 'prompt', lane, 'AGENTS.md')
+              if (isFile(laneFile)) {
+                try {
+                  const t = readFileSync(laneFile, 'utf8').replace(/^\uFEFF/, '')
+                  if (t.trim()) legacyPrompts[lane] = t
+                } catch { /* 读不到旧分区不挡本次抓取 */ }
+              }
+            }
+            const out = mergePromptForCapture({ repoText: repoExisting, localText: localToken, localPlatform: localOs, repoPlatform: repoPlat, legacyPrompts })
+            if (repoExisting !== out) {
+              mkdirSync(dirname(dst), { recursive: true })
+              writeFileSync(dst, out, 'utf8')
+              changed.push(dstRel)
+            }
+            files += 1
+            bytes += Buffer.byteLength(out, 'utf8')
+          }
+        } catch (e) {
+          errors.push(`prompt/AGENTS.md: ${(e && e.message) || e}`)
+        }
+      } else if (isFile(join(repoRoot, 'prompt', 'AGENTS.md'))) {
+        skippedByScope.push('prompt/AGENTS.md: 本机缺少该文件，仓库保留上一份')
+      }
+    }
     if (gatedItem('prompt', 'prompt-inject.md')) skipScopedItem(scope, repoRoot, 'prompt/prompt-inject.md', skippedByScope, local.dshHome)
     else copy(join(local.dshHome, 'prompt-inject.md'), 'prompt/prompt-inject.md')
   }
@@ -1753,7 +1953,8 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     return portCtx
   }
   if (foreign.foreign) getPortCtx()
-  const written = [], skipped = [], errors = [], conflicts = []
+  const written = [], skipped = [], errors = [], conflicts = [], warnings = []
+  const promptOverwriteItems = []
   let files = 0, bytes = 0
   applyBackupDir = ''
   let bootProfileApplied = false
@@ -2019,25 +2220,34 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
           let machineRaw = ''
           if (isFile(machineSrc)) machineRaw = readFileSync(machineSrc, 'utf8')
           else { try { machineRaw = readFileSync(patchDst, 'utf8') } catch { machineRaw = '' } }
-          const parts = partitionPatch(expandTokenText(machineRaw, roots))
+          const repoExpanded = expandTokenText(machineRaw, roots).replace(/\r\n/g, '\n')
+          const parts = partitionPatch(repoExpanded)
           let sharedRaw = ''
           try { sharedRaw = expandTokenText(readFileSync(sharedPath, 'utf8'), roots) } catch { sharedRaw = '' }
           // 共享区没有时保留本机原有的模型条目，别把本机模型清空
           if (!sharedRaw.trim()) sharedRaw = parts.shared.map((e) => e.text).join('\n\n')
-          const merged = composePatch(parts.preamble, parts.machine, sharedRaw).replace(/\r\n/g, '\n')
           let before = ''
           try { before = readFileSync(patchDst, 'utf8') } catch { /* 新文件 */ }
+          const pm = mergeMachinePatchForApply({ repoPatch: repoExpanded, localPatch: before, sharedModels: sharedRaw })
+          const merged = pm.text
           const missPatchTokens = missingTokens(merged)
           if (missPatchTokens.length) {
             skipped.push(`profile/cordis.patch.yml: 待确认路径 ${missPatchTokens.join(', ')}（已保留本机补丁，未写入未展开占位符）`)
           } else if (before !== merged) {
-            if (dryRun) written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+            const keepNote = pm.keptInsertCount ? `；保留本机独有 insert 子项 ${pm.keptInsertCount} 项` : ''
+            if (dryRun) written.push(`profiles/desktop/cordis.patch.yml（模型段按共享区覆盖${keepNote}）`)
             else {
               backupBeforeWrite(SHARED_PATCH_REL, patchDst, local.dshHome, errors)
               mkdirSync(dirname(patchDst), { recursive: true })
               writeFileSync(patchDst, merged, 'utf8')
-              written.push('profiles/desktop/cordis.patch.yml（模型段按共享区覆盖）')
+              written.push(`profiles/desktop/cordis.patch.yml（模型段按共享区覆盖${keepNote}）`)
             }
+          }
+          if (!missPatchTokens.length && pm.keptInsertCount > 0) {
+            skippedByScope.push(`profile/cordis.patch.yml: 已保留本机独有 insert 子项 ${pm.keptInsertCount} 项（按 id 判重未丢）：${pm.keptInsertIds.slice(0, 12).join('、') || '见本机补丁'}`)
+          }
+          if (!missPatchTokens.length && pm.removedLocalIds.length) {
+            skipped.push(`profile/cordis.patch.yml: 机器段跟云端合并时，本机独有的 ${pm.removedLocalIds.length} 个非 insert 条目被云端替换未保留（覆盖前已备份；如需保留请先推送）：${pm.removedLocalIds.slice(0, 20).join('、')}`)
           }
         } catch (e) {
           errors.push(`profile/cordis.patch.yml: ${(e && e.message) || e}`)
@@ -2238,7 +2448,16 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     // 来自另一套系统的内容先按本机路径翻译再应用（Windows 侧 PowerShell 直接读共享根），两边互相拉取。
     const promptCandidates = ['prompt/AGENTS.md', ...(LEGACY_LANES.includes(PLATFORM_LANE) ? [`prompt/${PLATFORM_LANE}/AGENTS.md`] : [])]
     if (scopeItemEnabled(scope, 'prompt', 'AGENTS.md')) {
-      const pickedPrompt = pickNewestRepoFile(repoRoot, promptCandidates)
+      // 共享根非空时一律以共享根为准（与 apply.ps1 的 shared 模式一致）：WebDAV 下载按落盘顺序产生 mtime，
+      // 旧分区文件 mtime 可能比共享根「新」几秒却内容过时；不能用下载顺序 mtime 跨布局挑主本。
+      const sharedPromptAbs = join(repoRoot, fromRepoPath('prompt/AGENTS.md'))
+      let sharedPromptNonEmpty = false
+      if (isFile(sharedPromptAbs)) {
+        try { sharedPromptNonEmpty = readFileSync(sharedPromptAbs, 'utf8').trim().length > 0 } catch { sharedPromptNonEmpty = false }
+      }
+      const pickedPrompt = sharedPromptNonEmpty
+        ? { rel: 'prompt/AGENTS.md', abs: sharedPromptAbs, mtimeMs: 0 }
+        : pickNewestRepoFile(repoRoot, promptCandidates.filter((rel) => rel !== 'prompt/AGENTS.md'))
       if (!pickedPrompt) {
         // 共享根与本平台分区都没有提示时，若只有外平台旧分区提示：翻译后暂存到 prompt-from-cloud，
         // 只有本机提示为空时才直接落地；本机已有手写提示绝不静默覆盖（可在面板手动预览合并）。
@@ -2278,36 +2497,52 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
         let liveText = ''
         try { liveText = readFileSync(live, 'utf8') } catch { liveText = '' }
         const rawPrompt = expandTokenText(readFileSync(pickedPrompt.abs, 'utf8'), roots).replace(/\r\n/g, '\n')
-        // 共享根提示来自另一套系统（或含 Windows 路径特征）时翻译；本平台旧 lane 的提示不算外来。
-        const foreignPrompt = hasWindowsPathMarkers(rawPrompt)
-          || (foreign.foreign && pickedPrompt.rel === 'prompt/AGENTS.md')
-        let finalPrompt = rawPrompt
-        if (foreignPrompt) {
-          const ported = portAgentsMd(rawPrompt, getPortCtx())
-          finalPrompt = ported.text
-          const stagePrompt = join(local.dshHome, 'prompt-from-cloud', 'AGENTS.md')
-          if (!dryRun) {
+        // 平台分区共存（用户确认的设计）：Mac 与 Windows 专属规则同时保留在提示文件各平台段内，
+        // 由 Agent 判断自己当前系统只遵循对应段落；本机非空但仓库尚无的段也保留不丢，不再整份互顶。
+        const repoPlat = inferPromptSourcePlatform(rawPrompt, (snapshot.contract && snapshot.contract.os) || '', (snapshot.contract && snapshot.contract.platformFamily) || '', PLATFORM_LANE)
+        const legacyPrompts = {}
+        const usedLegacyLanes = []
+        for (const lane of ['darwin', 'win32', 'linux']) {
+          const laneFile = join(repoRoot, 'prompt', lane, 'AGENTS.md')
+          if (isFile(laneFile) && laneFile !== pickedPrompt.abs) {
             try {
-              mkdirSync(dirname(stagePrompt), { recursive: true })
-              writeFileSync(stagePrompt, finalPrompt, 'utf8')
-              written.push('prompt-from-cloud/AGENTS.md（路径已翻译）')
-            } catch (e) { errors.push(`prompt-from-cloud/AGENTS.md: ${(e && e.message) || e}`) }
+              const t = expandTokenText(readFileSync(laneFile, 'utf8').replace(/^\uFEFF/, ''), roots)
+              if (t.trim()) { legacyPrompts[lane] = t; usedLegacyLanes.push(lane) }
+            } catch { /* 旧分区读取失败不挡本次 apply */ }
           }
-          skippedByScope.push(`prompt/AGENTS.md: 来自另一套系统（${pickedPrompt.rel}），已按本机路径翻译并应用（${ported.hits.length} 处；${ported.misses.length} 处未命中保持原样）`)
-        } else if (pickedPrompt.rel !== 'prompt/AGENTS.md') {
-          skippedByScope.push(`prompt/AGENTS.md: 使用旧平台分区里更新的 ${pickedPrompt.rel}`)
         }
+        const mergeOpts = { repoText: rawPrompt, localText: liveText, localPlatform: PLATFORM_LANE, repoPlatform: repoPlat, legacyPrompts }
+        const finalPrompt = mergePromptForApply(mergeOpts)
+        const overKeys = getPromptOverwrittenSections(mergeOpts)
         const promptMissing = missingTokens(finalPrompt)
         if (promptMissing.length) {
           skipped.push(`prompt/AGENTS.md: 待确认路径 ${promptMissing.join(', ')}（已保留本机提示）`)
           skippedByScope.push(`prompt/AGENTS.md: 含未确认占位符 ${promptMissing.slice(0, 3).join('、')}，未覆盖本机 AGENTS.md（在面板「本机路径」确认后再拉取）`)
-        } else if (liveText !== finalPrompt) {
-          if (dryRun) written.push('AGENTS.md（dryRun）')
-          else {
+        } else {
+          const liveNorm = liveText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+          if (liveNorm === finalPrompt) {
+            // 内容一致不写盘（重复 apply 幂等）
+          } else if (dryRun) {
+            written.push('AGENTS.md（平台分区合并，dryRun）')
+          } else {
             backupContentBeforeWrite(finalPrompt, live, local.dshHome, errors)
             writeFileSync(live, finalPrompt, 'utf8')
-            written.push(foreignPrompt ? 'AGENTS.md（跨平台移植后）' : `AGENTS.md（${pickedPrompt.rel}）`)
+            written.push(`AGENTS.md（平台分区共存合并，${pickedPrompt.rel}）`)
+            if (overKeys.length) {
+              const labels = overKeys.map(promptSectionShortLabel).join('、')
+              const bkFile = applyBackupDir ? join(applyBackupDir, 'AGENTS.md') : ''
+              warnings.push(`本机 AGENTS.md 的 ${labels} 含与云端不同的未同步改动，本次已被云端版本替换（原文件已备份${bkFile ? '到 ' + bkFile : ''}；如需保留请先推送或使用合并工具）`)
+              promptOverwriteItems.push({
+                repo: 'prompt/AGENTS.md', src: live,
+                label: `AGENTS.md（本机未同步段被云端替换：${labels}）`,
+                backup: bkFile,
+              })
+            }
           }
+          if (usedLegacyLanes.length) {
+            skippedByScope.push(`prompt/AGENTS.md: 已将旧平台分区提示（${usedLegacyLanes.map((l) => `prompt/${l}/AGENTS.md`).join('、')}）的空缺平台段并入共存`)
+          }
+          skippedByScope.push(`prompt/AGENTS.md: 已按平台分区共存应用（来源 ${pickedPrompt.rel}；macOS/Windows 专属段同时保留，Agent 按当前系统读取对应段）`)
         }
       }
     }
@@ -2473,11 +2708,28 @@ export function apply({ repoRoot, dshHome, appRoot, workspaceHome, profileName =
     backupDir: applyBackupDir,
     at: new Date().toISOString(),
   }
+  applySummary.promptOverwritten = promptOverwriteItems.length ? promptOverwriteItems[0].label : ''
+  applySummary.promptNote = warnings.join('；')
   if (!dryRun) {
+    // 与本机 PowerShell 侧共用同一 schema：{ at, total, items: [{ repo, src, label, backup }] }，面板「被覆盖配置」卡直接可读
+    try {
+      const ovFile = join(local.dshHome, 'config-sync-overwrite.json')
+      let prevItems = []
+      try {
+        const d = JSON.parse(readFileSync(ovFile, 'utf8'))
+        if (d && Array.isArray(d.items)) prevItems = d.items.filter((it) => it && it.repo !== 'prompt/AGENTS.md')
+      } catch { prevItems = [] }
+      const mergedItems = [...prevItems, ...promptOverwriteItems]
+      if (mergedItems.length) {
+        writeFileSync(ovFile, JSON.stringify({ at: new Date().toISOString(), total: mergedItems.length, items: mergedItems }, null, 2) + '\n', 'utf8')
+      } else if (existsSync(ovFile)) {
+        rmSync(ovFile, { force: true })
+      }
+    } catch { /* 覆盖报告写失败不影响已备份的主流程 */ }
     try { writeFileSync(join(local.dshHome, 'apply-last-result.json'), JSON.stringify(applySummary, null, 2) + '\n', 'utf8') } catch { /* 摘要文件写不进去不影响主结果 */ }
   }
 
-  return { ok: errors.length === 0, written, skipped, errors, conflicts, files, bytes, local, backupDir: applyBackupDir, skippedByScope, summary: applySummary }
+  return { ok: errors.length === 0, written, skipped, errors, conflicts, warnings, files, bytes, local, backupDir: applyBackupDir, skippedByScope, summary: applySummary }
 }
 
 /**
@@ -3386,14 +3638,19 @@ export async function runCli(argv) {
         console.log(pushed.err || pushed.out || '已推送')
       }
       if (useWebdav) {
-        // 「删除云端副本」队列必须在上传**之前**消费：先删掉被排除/关组的那些，
-        // 再传剩下的。顺序反了会把刚删的又传回去（PS 侧 sync.ps1 也是这个顺序）。
+        // downloadRepo 留在本地镜像里的 `.conflict-<ts>` 留底不是配置内容：先移到 backups，绝不上传
+        const arch = archiveLocalConflictBackups(repoRoot, dshHome)
+        if (arch.moved.length) console.log(`本地镜像清理：已把 ${arch.moved.length} 个 .conflict-* 留底副本移到备份目录（不上传）`)
+        for (const e of arch.errors) console.error(`  [!] ${e}`)
+        // 用户主动选择的「删除云端副本」队列保持在上传前消费（已删本地的排除文件不能被 upload 重新传回），
+        // 但只移除删除成功的前缀，失败项写回队列供下次重试。迁移清理不在此处，放到上传并验证之后。
         const delQ = readCloudDeleteQueue(dshHome)
         if (delQ.prefixes.length) {
           const del = await deletePrefixes(w, delQ.prefixes)
           console.log(`云端清理：按「删除云端副本」删除 ${del.deleted.length} 个文件（${delQ.prefixes.length} 条前缀）`)
           for (const e of del.errors) console.error(`  [!] ${e}`)
-          clearCloudDeleteQueue(dshHome)
+          writeCloudDeletePrefixes(dshHome, del.remaining || [])
+          if ((del.remaining || []).length) console.log(`  [!] 删除云端副本有 ${del.remaining.length} 条前缀未删成功，已保留队列待重试`)
         }
         const up = await uploadRepo(w, repoRoot)
         for (const e of up.errors) console.error(`  [!] ${e}`)
@@ -3405,6 +3662,15 @@ export async function runCli(argv) {
         for (const e of purge.errors) console.error(`  [!] ${e}`)
         if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
         for (const e of lockPurge.errors) console.error(`  [!] ${e}`)
+        // 旧平台分区迁移清理：只在上传之后执行，且内部逐个回读目标 sha256 验证一致 + 内容等价才删远端旧文件
+        if (!up.ok) console.log('迁移清理提示：替换上传有错误，未通过云端目标字节回读验证的旧分区一律保留不删')
+        const mig = await processMigrationCleanup(w, dshHome, repoRoot)
+        for (const line of mig.lines) console.log(line)
+        for (const e of mig.errors) console.error(`  [!] 迁移清理：${e}`)
+        for (const p of mig.pendingNotes.slice(0, 5)) console.log(`  [i] ${p}`)
+        const cfPurge = await purgeConflictBackupsFromCloud(w)
+        if (cfPurge.deleted.length) console.log(`云端清理：删除 ${cfPurge.deleted.length} 个历史 .conflict-* 留底副本（非配置内容）`)
+        for (const e of cfPurge.errors) console.error(`  [!] ${e}`)
         return up.ok ? 0 : 1
       }
       return 0

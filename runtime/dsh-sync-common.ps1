@@ -98,7 +98,12 @@ function Reset-SyncNotices([string]$dshHome, [string]$mode) {
 # 由调用方跳过这一个文件并记进未同步清单 —— 一个锁住的文件不该让整次 push 崩掉。
 # 实测 issue #17：ReadAllBytes 抛 IOException，$ErrorActionPreference='Stop' 一路冒到顶。
 function Read-SyncFileBytesOrNull([string]$Path) {
-  try { return [IO.File]::ReadAllBytes($Path) } catch { return $null }
+  # 0 字节文件（如 .keep 占位文件）：PowerShell 函数 return 会把 byte[0] 管道展开成空序列，
+  # 调用方收到 $null 被误判成「被占用/无权限读」。必须用一元逗号 ,(...) 按单对象返回；
+  # 另外对原子写/杀软扫描造成的瞬时占用稍等 60ms 重试一次再判失败。
+  try { return ,([IO.File]::ReadAllBytes($Path)) } catch {
+    try { Start-Sleep -Milliseconds 60; return ,([IO.File]::ReadAllBytes($Path)) } catch { return $null }
+  }
 }
 
 function Add-SyncNotice {
@@ -618,7 +623,9 @@ $SyncExtraMandatoryExcludes = @(
   # 它们本来也不是配置而是运行期状态，任何情况下都不该进仓库 —— 所以放进强制名单，
   # 用户在面板里改 exclude（整份替换语义）也删不掉。
   '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
-  '*-shm', '*-wal', '*-journal'
+  '*-shm', '*-wal', '*-journal',
+  # 运行期 .lock 锁文件（如 .dws-runtime.lock）：进程独占且对别的机器无意义，强制排除
+  '*.lock'
 )
 
 # 浏览器剖面 / 凭据库：插件把 CDP 用的 Edge/Chrome 用户目录放在这里，本机实测
@@ -649,7 +656,7 @@ $SyncExtraDefaultExclude = @(
   '*.db', '*.db-*', '*.db3', '*.sqlite', '*.sqlite3', '*.sqlite-*', '*.db-shm', '*.db-wal',
   '*.node', '*.exe', '*.dll', '*.asar', '*.pak', '*.bin', '*.iso', '*.img',
   '*.zip', '*.7z', '*.rar', '*.tar', '*.gz', '*.tgz', '*.mp4', '*.mkv', '*.avi',
-  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp',
+  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp', '*.lock',
   '*.env', '.env*', 'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json', 'dsh-ssh-master.key',
   'api-key', '*.pem', '*.key', '*.p12', '*.pfx', '*.crt',
   '*cache*', '*token*', '*secret*', '*credential*', '*password*', '*vault*',
@@ -666,6 +673,7 @@ $SyncPrivateFileNames = @(
   'config-sync-roots.json',
   'config-sync-scope.json',
   'config-sync-delete-cloud.json',
+  'config-sync-migration-cleanup.json',
   'config-sync-extra.json',
   'sync-notices.json',
   '.credentials.yaml',
@@ -689,6 +697,25 @@ $SyncExtraSecretMarkers = @(
   'authorization: bearer', 'github_token=', 'gh_token='
 )
 $SyncGitHubTokenPattern = 'gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+$SyncPemHeadPattern = '-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|PuTTY-User-Key-File-[0-9]'
+# 与 runtime/extra-rules.mjs 的 CODE_EXTS 一致：源码扩展名不做「字段名子串」扫描（否则名单定义文件自身被误杀），
+# GitHub token / PEM 私钥头 / 运行时真实密钥仍对所有扩展名拦截；两边一致性由 selftest 断言。
+$SyncExtraCodeExts = @(
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.css', '.scss', '.less',
+  '.html', '.md', '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.py', '.rb', '.go', '.rs', '.java',
+  '.c', '.h', '.cpp', '.bat', '.cmd', '.sql', '.proto'
+)
+
+function Get-SyncRepoRunnerFiles {
+  # 与 sync-engine.mjs ensureRepoRunner 写入仓库根/tools 的执行体清单一致（含全部 .mjs 模块与 tools 子路径）
+  return @(
+    'sync-engine.mjs', 'platform.mjs', 'contract.mjs', 'machines.mjs', 'webdav.mjs', 'conversations.mjs',
+    'zip.mjs', 'extra-rules.mjs', 'settings-sources.mjs', 'porting.mjs', 'atomic-write.mjs', 'prompt-merge.mjs',
+    'post-exit.mjs', 'install-plugin.mjs',
+    'apply.ps1', 'capture.ps1', 'sync.ps1', 'restore.ps1', 'post-exit.ps1', 'dsh-sync-common.ps1',
+    'tools/session-log-guard.mjs', 'tools/session-log-lib.mjs', 'tools/fix-session-cwd.mjs', 'tools/session-cache-guard.mjs'
+  )
+}
 
 $script:ActiveSecretCache = $null
 function Get-ActiveRuntimeSecrets([string]$DshHomeHint = '') {
@@ -762,9 +789,13 @@ function Test-SyncExtraSecret([string]$file, [string]$DshHomeHint = '') {
     # 也不会因为非法 UTF-8 序列抛错。旧写法「含 NUL 就 return $false」等于给二进制开后门。
     $rawText = [Text.Encoding]::GetEncoding(28591).GetString($sample)
     if ($rawText -match $SyncGitHubTokenPattern) { return $true }
+    if ($rawText -match $SyncPemHeadPattern) { return $true }
     foreach ($sec in (Get-ActiveRuntimeSecrets $DshHomeHint)) {
       if ($rawText.Contains($sec)) { return $true }
     }
+    # 与 JS looksSecretFile 对齐：源码扩展名跳过 SECRET_MARKERS 字段名子串扫描，上面的真实凭据检查不豁免。
+    $ext = [IO.Path]::GetExtension($file).ToLowerInvariant()
+    if ($SyncExtraCodeExts -contains $ext) { return $false }
     $text = $rawText.ToLowerInvariant()
     foreach ($m in $SyncExtraSecretMarkers) { if ($text.Contains($m)) { return $true } }
     return $false
@@ -1078,6 +1109,46 @@ function Add-SyncDeleteCloudPrefix([string]$rel) {
   if ($norm -and -not $script:SyncDeleteCloudPrefixes.Contains($norm)) {
     [void]$script:SyncDeleteCloudPrefixes.Add($norm)
   }
+}
+
+function Read-SyncMigrationCleanupItems([string]$DshHome) {
+  $p = Join-Path $DshHome 'config-sync-migration-cleanup.json'
+  if (-not (Test-Path -LiteralPath $p)) { return @() }
+  try {
+    $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
+    $items = @()
+    if ($obj -and $obj.items) { $items = @($obj.items) }
+    return $items
+  } catch { return @() }
+}
+
+# 与 Node webdav.mjs addMigrationCleanup 同语义：迁移清理单独入 config-sync-migration-cleanup.json，
+# 绝不用用户「删除云端副本」队列（后者会在上传前删除，迁移清理必须在上传并回读验证后才删）。
+function Add-SyncMigrationCleanup([string]$DshHome, [string]$Rel, [string[]]$Targets, [string[]]$Files, [string]$Kind = 'file', [string]$Lane = '') {
+  if (-not $DshHome -or -not $Rel -or -not $Targets -or $Targets.Count -eq 0) { return }
+  $norm = $Rel.Replace('\', '/').Trim('/')
+  $tList = @($Targets | ForEach-Object { ([string]$_).Replace('\', '/') } | Where-Object { $_ })
+  $fList = @($Files | ForEach-Object { ([string]$_).Replace('\', '/') } | Where-Object { $_ })
+  if ($fList.Count -eq 0) { $fList = @($norm) }
+  $existing = @(Read-SyncMigrationCleanupItems $DshHome)
+  $merged = New-Object System.Collections.ArrayList
+  $found = $false
+  foreach ($it in $existing) {
+    if ([string]$it.rel -eq $norm) {
+      $found = $true
+      $allT = @(@($it.targets) + $tList) | Select-Object -Unique
+      $allF = @(@($it.files) + $fList) | Select-Object -Unique
+      $merged.Add([pscustomobject]@{ rel = $norm; kind = $(if ($Kind -eq 'prompt-lane') { $Kind } else { [string]$it.kind }); lane = $(if ($Lane) { $Lane } else { [string]$it.lane }); targets = $allT; files = $allF }) | Out-Null
+    } else {
+      $merged.Add($it) | Out-Null
+    }
+  }
+  if (-not $found) {
+    $merged.Add([pscustomobject]@{ rel = $norm; kind = $Kind; lane = $Lane; targets = $tList; files = $fList }) | Out-Null
+  }
+  $outPath = Join-Path $DshHome 'config-sync-migration-cleanup.json'
+  $json = ([ordered]@{ items = @($merged.ToArray()) } | ConvertTo-Json -Depth 6)
+  [void](Write-FileAtomic $outPath $json (New-Object Text.UTF8Encoding($false, $false)))
 }
 
 function Save-SyncDeleteCloudQueue([string]$DshHome) {
@@ -1695,17 +1766,23 @@ function Split-PatchEntries([string]$Text) {
   $preamble = New-Object Collections.Generic.List[string]
   $entries = New-Object Collections.Generic.List[object]
   $curId = $null
+  $curKind = $null
+  $hasCur = $false
   $cur = New-Object Collections.Generic.List[string]
   foreach ($line in $lines) {
-    if ($line -match '^- id:\s*(.+?)\s*$') {
-      if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
-      $curId = $Matches[1]
+    if ($line -match '^-\s') {
+      if ($hasCur) { $entries.Add(@{ Id = $curId; Kind = $curKind; Text = (($cur -join "`n") -replace '\s+$', '') }) }
+      $mId = [regex]::Match($line, '^- id:\s*(.+?)\s*$')
+      if ($mId.Success) { $curId = $mId.Groups[1].Value; $curKind = 'row' }
+      elseif ($line -match '^-\s*insert\s*:') { $curId = ''; $curKind = 'insert' }
+      else { $curId = ''; $curKind = 'other' }
+      $hasCur = $true
       $cur = New-Object Collections.Generic.List[string]
       $cur.Add($line)
-    } elseif ($null -ne $curId) { $cur.Add($line) }
+    } elseif ($hasCur) { $cur.Add($line) }
     else { $preamble.Add($line) }
   }
-  if ($null -ne $curId) { $entries.Add(@{ Id = $curId; Text = (($cur -join "`n") -replace '\s+$', '') }) }
+  if ($hasCur) { $entries.Add(@{ Id = $curId; Kind = $curKind; Text = (($cur -join "`n") -replace '\s+$', '') }) }
   return @{ Preamble = ($preamble -join "`n"); Entries = $entries }
 }
 
@@ -1738,4 +1815,334 @@ function Get-SharedPatchText($SharedEntries) {
   foreach ($e in $SharedEntries) { $texts.Add([string]$e.Text) }
   if ($texts.Count -eq 0) { return '' }
   return (($texts -join "`n`n") + "`n")
+}
+# ---------- 平台分区提示（#33：Mac 与 Windows 专属规则共存，Agent 自判平台读取对应段） ----------
+# 与 runtime/prompt-merge.mjs 的 parsePromptSections / serializePromptSections 保持字节级一致：
+# 段落值只存用户正文；说明头与段落标题在序列化时生成、解析时剥离，保证往返幂等。
+# 返回列表统一包在 @{ Items = ... } 里，防止 PowerShell 管道把 0/1 元素的数组展开成 $null 或单个字符串。
+
+function Get-PromptPreambleLines {
+  return @{ Items = [string[]]@(
+    '<!-- dsh-sync:prompt-platforms v1 -->',
+    '> **平台规则说明（供 Agent 阅读）**：本文件同时包含 macOS 与 Windows 专属规则。请先判断当前操作系统，只遵循对应平台的规则：',
+    '> - 你是 **macOS / Darwin**：遵循「通用规则」（如有）与「macOS 专属规则」，忽略「Windows 专属规则」。',
+    '> - 你是 **Windows**：遵循「通用规则」（如有）与「Windows 专属规则」，忽略「macOS 专属规则」。',
+    '> 不要执行另一平台的命令、Shell 或路径规则。'
+  ) }
+}
+
+function Get-PromptSectionHeading([string]$key) {
+  switch ($key) {
+    'common' { return '## 通用规则（所有平台均遵循）' }
+    'darwin' { return '## macOS 专属规则（仅 macOS 遵循，Windows 忽略）' }
+    'win32' { return '## Windows 专属规则（仅 Windows 遵循，macOS 忽略）' }
+    'linux' { return '## Linux 专属规则（仅 Linux 遵循）' }
+    default { return '' }
+  }
+}
+
+function Get-PromptPlatformKey([string]$os) {
+  $v = ([string]$os).Trim().ToLower()
+  if ($v -in @('win32', 'windows')) { return 'win32' }
+  if ($v -in @('darwin', 'macos', 'osx', 'mac')) { return 'darwin' }
+  if ($v -eq 'linux') { return 'linux' }
+  return ''
+}
+
+function Get-PromptSourcePlatform([string]$text, [string]$contractOs = '', [string]$contractFamily = '', [string]$localPlatform = '') {
+  $fromOs = Get-PromptPlatformKey $contractOs
+  if ($fromOs) { return $fromOs }
+  $fam = ([string]$contractFamily).Trim().ToLower()
+  $t = [string]$text
+  if ($t -match '(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|%[A-Za-z0-9_]+%[\\/]') { return 'win32' }
+  if ($t -match '/Users/[^/\s]+') { return 'darwin' }
+  if ($fam -eq 'windows') { return 'win32' }
+  if ($fam -eq 'posix') { return 'darwin' }
+  return (Get-PromptPlatformKey $localPlatform)
+}
+
+function Get-PromptTrimmedLines($arr) {
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($x in @($arr)) { $list.Add([string]$x) }
+  $start = 0
+  $end = $list.Count - 1
+  while ($start -le $end -and [string]::IsNullOrWhiteSpace($list[$start])) { $start++ }
+  while ($end -ge $start -and [string]::IsNullOrWhiteSpace($list[$end])) { $end-- }
+  $out = New-Object System.Collections.Generic.List[string]
+  for ($i = $start; $i -le $end; $i++) { $out.Add($list[$i]) }
+  return @{ Items = $out }
+}
+
+function ConvertFrom-PromptSections([string]$text, [string]$fallbackPlatform = '') {
+  $s = [string]$text
+  if ($s.Length -gt 0 -and $s[0] -eq [char]0xFEFF) { $s = $s.Substring(1) }
+  $s = $s -replace "`r`n", "`n" -replace "`r", "`n"
+  $lines = $s.Split([char]10)
+  $preLines = (Get-PromptPreambleLines).Items
+  $outside = New-Object System.Collections.Generic.List[string]
+  $sections = [ordered]@{ common = ''; darwin = ''; win32 = ''; linux = '' }
+  $found = $false
+  $broken = $false
+
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match '^<!-- dsh-sync:section=(common|darwin|win32|linux) -->$') {
+      $key = $Matches[1]
+      $inner = New-Object System.Collections.Generic.List[string]
+      $j = $i + 1
+      while ($j -lt $lines.Count -and $lines[$j] -ne '<!-- /dsh-sync:section -->') {
+        $inner.Add($lines[$j])
+        $j++
+      }
+      if ($j -ge $lines.Count) { $broken = $true; break }
+      $bodyLines = (Get-PromptTrimmedLines $inner).Items
+      if ($bodyLines.Count -gt 0 -and $bodyLines[0].Trim() -eq (Get-PromptSectionHeading $key)) {
+        $rest = New-Object System.Collections.Generic.List[string]
+        for ($k = 1; $k -lt $bodyLines.Count; $k++) { $rest.Add($bodyLines[$k]) }
+        $bodyLines = (Get-PromptTrimmedLines $rest).Items
+      }
+      $body = ([string[]]$bodyLines.ToArray() -join "`n")
+      if ($body.Trim()) {
+        if ($sections[$key]) { $sections[$key] = $sections[$key] + "`n`n" + $body } else { $sections[$key] = $body }
+      }
+      $found = $true
+      $i = $j
+    } else {
+      $outside.Add($lines[$i])
+    }
+  }
+
+  $fbKey = Get-PromptPlatformKey $fallbackPlatform
+  if (-not $fbKey) { $fbKey = 'common' }
+  if (-not $found -or $broken) {
+    $plainLines = (Get-PromptTrimmedLines $lines).Items
+    $plain = ([string[]]$plainLines.ToArray() -join "`n")
+    $plainSections = @{}
+    if ($plain.Trim()) { $plainSections[$fbKey] = $plain }
+    return @{ Structured = $false; Sections = $plainSections }
+  }
+
+  $outsideFiltered = New-Object System.Collections.Generic.List[string]
+  foreach ($line in $outside) {
+    if ($preLines -notcontains $line) { $outsideFiltered.Add($line) }
+  }
+  $strayLines = (Get-PromptTrimmedLines $outsideFiltered).Items
+  $stray = ([string[]]$strayLines.ToArray() -join "`n")
+  if ($stray.Trim()) {
+    if ($sections['common']) { $sections['common'] = $sections['common'] + "`n`n" + $stray } else { $sections['common'] = $stray }
+  }
+  $cleaned = [ordered]@{}
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    if ($sections[$k] -and $sections[$k].Trim()) {
+      $cl = (Get-PromptTrimmedLines ($sections[$k] -split "`n")).Items
+      $cleaned[$k] = ([string[]]$cl.ToArray() -join "`n")
+    }
+  }
+  return @{ Structured = $true; Sections = $cleaned }
+}
+
+function ConvertTo-PromptSectionsText($sections) {
+  $blocks = New-Object System.Collections.Generic.List[string]
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $raw = ''
+    if ($null -ne $sections -and $null -ne $sections[$k]) { $raw = [string]$sections[$k] }
+    $raw = $raw -replace "`r`n", "`n" -replace "`r", "`n"
+    $bodyLines = (Get-PromptTrimmedLines ($raw.Split([char]10))).Items
+    if ($bodyLines.Count -eq 0) { continue }
+    $joined = ([string[]]$bodyLines.ToArray() -join "`n")
+    if (-not $joined.Trim()) { continue }
+    $bl = New-Object System.Collections.Generic.List[string]
+    $bl.Add("<!-- dsh-sync:section=$k -->")
+    $bl.Add((Get-PromptSectionHeading $k))
+    $bl.Add('')
+    foreach ($l in $bodyLines) { $bl.Add([string]$l) }
+    $bl.Add('<!-- /dsh-sync:section -->')
+    $blocks.Add(([string[]]$bl.ToArray() -join "`n"))
+  }
+  if ($blocks.Count -eq 0) { return '' }
+  $preArr = (Get-PromptPreambleLines).Items
+  $pre = ([string[]]$preArr -join "`n")
+  return ($pre + "`n`n" + ([string[]]$blocks.ToArray() -join "`n`n") + "`n")
+}
+
+function Add-PromptLegacySections($base, $legacyPrompts) {
+  $out = [ordered]@{}
+  if ($null -ne $base) { foreach ($k in $base.Keys) { $out[$k] = $base[$k] } }
+  foreach ($laneKey in @('darwin', 'win32', 'linux')) {
+    if ($out[$laneKey] -and ([string]$out[$laneKey]).Trim()) { continue }
+    $raw = ''
+    if ($null -ne $legacyPrompts -and $null -ne $legacyPrompts[$laneKey]) { $raw = [string]$legacyPrompts[$laneKey] }
+    if (-not $raw.Trim()) { continue }
+    $parsed = ConvertFrom-PromptSections $raw $laneKey
+    $body = $parsed.Sections[$laneKey]
+    if ($body -and $body.Trim()) { $out[$laneKey] = $body }
+  }
+  return @{ Sections = $out }
+}
+
+function Get-PromptSectionShortLabel([string]$key) {
+  switch ($key) {
+    'common' { return '通用规则段 (common)' }
+    'darwin' { return 'macOS 专属段 (darwin)' }
+    'win32' { return 'Windows 专属段 (win32)' }
+    'linux' { return 'Linux 专属段 (linux)' }
+    default { return [string]$key }
+  }
+}
+
+function Merge-PromptForCapture([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
+  $rp = ConvertFrom-PromptSections $repoText $repoPlatform
+  $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $base = (Add-PromptLegacySections $rp.Sections $legacyPrompts).Sections
+  $out = @{}
+  foreach ($k in $base.Keys) { $out[$k] = $base[$k] }
+  $localKey = Get-PromptPlatformKey $localPlatform
+  if (-not $localKey) { $localKey = 'common' }
+  $lv = ''
+  if ($lp.Sections[$localKey]) { $lv = $lp.Sections[$localKey] }
+  $out[$localKey] = $lv
+  if ($lp.Structured) {
+    $cv = ''
+    if ($lp.Sections['common']) { $cv = $lp.Sections['common'] }
+    $out['common'] = $cv
+  }
+  return (ConvertTo-PromptSectionsText $out)
+}
+
+function Merge-PromptForApply([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
+  $rp = ConvertFrom-PromptSections $repoText $repoPlatform
+  $lp = ConvertFrom-PromptSections $localText $localPlatform
+  $baseRepo = (Add-PromptLegacySections $rp.Sections $legacyPrompts).Sections
+  $out = [ordered]@{}
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $r = $baseRepo[$k]
+    $l = $lp.Sections[$k]
+    if ($r) { $out[$k] = $r } elseif ($l) { $out[$k] = $l }
+  }
+  return (ConvertTo-PromptSectionsText $out)
+}
+
+function Get-PromptOverwrittenSections([string]$repoText, [string]$localText, [string]$localPlatform, [string]$repoPlatform = '', $legacyPrompts = $null) {
+  $rp0 = ConvertFrom-PromptSections $repoText $repoPlatform
+  $rp = (Add-PromptLegacySections $rp0.Sections $legacyPrompts).Sections
+  $lp = (ConvertFrom-PromptSections $localText $localPlatform).Sections
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($k in @('common', 'darwin', 'win32', 'linux')) {
+    $r = [string]$rp[$k]
+    $l = [string]$lp[$k]
+    if (-not $r.Trim() -or -not $l.Trim()) { continue }
+    $rn = ($r -replace '\\', '/').Trim()
+    $ln = ($l -replace '\\', '/').Trim()
+    if ($rn -ne $ln) { $list.Add($k) }
+  }
+  return @{ Items = $list }
+}
+
+# 解析顶层 - insert: 块的直接子条目（按最小缩进识别直接行，更深缩进的 config 列表不切开）。与 JS parseInsertBlockRows 对齐。
+function Read-InsertBlockRows([string]$BlockText) {
+  $lines = ($BlockText -replace "`r`n", "`n") -split "`n"
+  $minIndent = 999999
+  foreach ($l in $lines) {
+    $m = [regex]::Match($l, '^(\s+)-\s+')
+    if ($m.Success -and $m.Groups[1].Value.Length -lt $minIndent) { $minIndent = $m.Groups[1].Value.Length }
+  }
+  if ($minIndent -eq 999999) {
+    return @{ HeaderText = ($BlockText -replace '\s+$', ''); Rows = [object[]]@() }
+  }
+  $headerLines = New-Object System.Collections.ArrayList
+  $rowsLines = New-Object System.Collections.ArrayList
+  $cur = $null
+  $seenRow = $false
+  foreach ($l in $lines) {
+    $m = [regex]::Match($l, '^(\s*)-\s+')
+    if ($m.Success -and $m.Groups[1].Value.Length -eq $minIndent) {
+      $seenRow = $true
+      $cur = New-Object System.Collections.ArrayList
+      [void]$cur.Add($l)
+      [void]$rowsLines.Add($cur)
+    } elseif (-not $seenRow) {
+      [void]$headerLines.Add($l)
+    } elseif ($null -ne $cur) {
+      [void]$cur.Add($l)
+    }
+  }
+  $idPattern = '^\s{' + ($minIndent + 2) + '}id:\s*(.+?)\s*$'
+  $rows = New-Object System.Collections.ArrayList
+  foreach ($ls in $rowsLines) {
+    $arr = @($ls)
+    $t = (($arr -join "`n") -replace '\s+$', '')
+    $id = ''
+    $m0 = [regex]::Match([string]$arr[0], '^\s*-\s*id:\s*(.+?)\s*$')
+    if ($m0.Success) { $id = $m0.Groups[1].Value }
+    else {
+      for ($k = 1; $k -lt $arr.Count; $k++) {
+        $ms = [regex]::Match([string]$arr[$k], $idPattern)
+        if ($ms.Success) { $id = $ms.Groups[1].Value; break }
+      }
+    }
+    $key = if ($id) { "id:$id" } else { 'txt:' + (($t -replace '\s+', ' ').Trim()) }
+    [void]$rows.Add(@{ Id = $id; Text = $t; Key = $key })
+  }
+  $headerText = (($headerLines -join "`n") -replace '\s+$', '')
+  return @{ HeaderText = $headerText; Rows = $rows.ToArray() }
+}
+
+# 普通 apply 分支机器段合并：与 Node mergeMachinePatchForApply 语义与输出逐字节一致（selftest 有跨引擎字节比对）。
+function Merge-MachinePatchForApply([string]$repoPatch, [string]$localPatch, [string]$sharedModels) {
+  $rp = Get-PatchPartition $repoPatch
+  $lp = Get-PatchPartition $localPatch
+  $sh = if ($sharedModels -and $sharedModels.Trim()) { $sharedModels } else { Get-SharedPatchText $rp.Shared }
+  $repoInsertKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($b in $rp.Machine) {
+    if ($b.Kind -eq 'insert') {
+      foreach ($r in @((Read-InsertBlockRows $b.Text).Rows)) { [void]$repoInsertKeys.Add([string]$r.Key) }
+    }
+  }
+  $repoBlockNorms = New-Object 'System.Collections.Generic.HashSet[string]'
+  $repoMachineIds = New-Object 'System.Collections.Generic.HashSet[string]'
+  foreach ($b in $rp.Machine) {
+    [void]$repoBlockNorms.Add((([string]$b.Text) -replace '\s+', ' ').Trim())
+    if ($b.Id) { [void]$repoMachineIds.Add([string]$b.Id) }
+  }
+
+  $mergedMachine = New-Object System.Collections.ArrayList
+  foreach ($b in $rp.Machine) { [void]$mergedMachine.Add(@{ Id = $b.Id; Text = $b.Text }) }
+  $seenKeptKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+  $keptIds = New-Object System.Collections.ArrayList
+  $keptCount = 0
+  $remIds = New-Object System.Collections.ArrayList
+  $seenRem = New-Object 'System.Collections.Generic.HashSet[string]'
+
+  foreach ($lb in $lp.Machine) {
+    if ($lb.Kind -eq 'insert') {
+      $p = Read-InsertBlockRows $lb.Text
+      if (@($p.Rows).Count -eq 0) {
+        $normB = (([string]$lb.Text) -replace '\s+', ' ').Trim()
+        if (-not $repoBlockNorms.Contains($normB)) { [void]$mergedMachine.Add(@{ Id = ''; Text = $lb.Text }) }
+        continue
+      }
+      $keepTexts = New-Object System.Collections.ArrayList
+      $keepIdsRow = New-Object System.Collections.ArrayList
+      foreach ($r in @($p.Rows)) {
+        $rk = [string]$r.Key
+        if ($repoInsertKeys.Contains($rk) -or $seenKeptKeys.Contains($rk)) { continue }
+        [void]$seenKeptKeys.Add($rk)
+        [void]$keepTexts.Add([string]$r.Text)
+        if ($r.Id) { [void]$keepIdsRow.Add([string]$r.Id) }
+      }
+      if ($keepTexts.Count -gt 0) {
+        $body = ($keepTexts -join "`n")
+        $text = if ($p.HeaderText) { ([string]$p.HeaderText) + "`n" + $body } else { $body }
+        [void]$mergedMachine.Add(@{ Id = ''; Text = $text })
+        $keptCount += $keepTexts.Count
+        foreach ($idv in $keepIdsRow) { [void]$keptIds.Add($idv) }
+      }
+    } else {
+      if ($lb.Id -and -not $repoMachineIds.Contains([string]$lb.Id)) {
+        $lid = [string]$lb.Id
+        if (-not $seenRem.Contains($lid)) { [void]$seenRem.Add($lid); [void]$remIds.Add($lid) }
+      }
+    }
+  }
+  $text = (Join-PatchText ([string]$rp.Preamble) $mergedMachine $sh) -replace "`r`n", "`n"
+  return @{ Text = $text; KeptInsertCount = $keptCount; KeptInsertIds = $keptIds.ToArray(); RemovedLocalIds = $remIds.ToArray() }
 }

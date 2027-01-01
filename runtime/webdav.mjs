@@ -22,12 +22,12 @@
 //   - 证书校验不可关闭（Node 的 https 默认校验；要放行请走系统信任库）。
 
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep as SEP } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 /** WebDAV 方法体里常用的 XML 命名空间。 */
 const NS_DAV = 'DAV:'
@@ -502,11 +502,55 @@ export function listLocalFiles(root) {
       if (e.name === '.git') continue
       const childRel = rel ? `${rel}/${e.name}` : e.name
       if (e.isDirectory()) visit(join(dir, e.name), childRel)
-      else if (e.isFile()) out.push(childRel)
+      else if (e.isFile() && !isConflictBackupName(e.name)) out.push(childRel)
     }
   }
   if (existsSync(root)) visit(root, '')
   return out
+}
+
+/** downloadRepo 冲突留底文件的精确后缀：`<文件名>.conflict-<毫秒时间戳>`。 */
+export function isConflictBackupName(name) {
+  return /\.conflict-\d+$/.test(String(name || ''))
+}
+
+/**
+ * 推送前把本地仓库镜像里的 `.conflict-*` 留底移到 `<dshHome>/backups/webdav-mirror-conflicts/`。
+ *
+ * downloadRepo 发现镜像旧文件与云端不同时，会在镜像目录原地留 `.conflict-<ts>` 副本（保护本地数据）。
+ * 这些副本不属于同步配置，留在镜像目录里既撑大扫描量，也容易被误传上云再拉回来循环污染。
+ * 这里移到备份目录（跨盘用读写字节复制而不是 rename，Windows 上仓库常在 D: 盘而 ~/.dsh 在 C: 盘），
+ * 原文件内容字节不动；即使个别移动失败也不阻断推送（listLocalFiles 本身已跳过它们）。
+ */
+export function archiveLocalConflictBackups(repoRoot, dshHome) {
+  const moved = [], errors = []
+  if (!repoRoot || !existsSync(repoRoot)) return { moved, errors }
+  const backupRoot = join(String(dshHome || ''), 'backups', 'webdav-mirror-conflicts')
+  const visit = (dir, rel) => {
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch (e) {
+      errors.push(`${rel || '.'}: 目录读取失败 ${(e && e.message) || e}`)
+      return
+    }
+    for (const e of entries) {
+      if (e.name === '.git') continue
+      const childRel = rel ? `${rel}/${e.name}` : e.name
+      const full = join(dir, e.name)
+      if (e.isDirectory()) { visit(full, childRel); continue }
+      if (!e.isFile() || !isConflictBackupName(e.name)) continue
+      try {
+        const dst = join(backupRoot, ...childRel.split('/'))
+        mkdirSync(dirname(dst), { recursive: true })
+        writeFileSync(dst, readFileSync(full))
+        rmSync(full, { force: true })
+        moved.push(childRel)
+      } catch (e) {
+        errors.push(`${childRel}: 归档失败 ${(e && e.message) || e}`)
+      }
+    }
+  }
+  visit(repoRoot, '')
+  return { moved, errors }
 }
 
 
@@ -664,7 +708,10 @@ export async function uploadRepo(w, localRepo, { dryRun = false, onProgress = nu
   const remoteSet = new Set(remoteMeta.keys())
   const ensuredDirs = new Set()
 
-  const files = listLocalFiles(localRepo)
+  let hasSharedPrompt = false
+  try { hasSharedPrompt = readFileSync(join(localRepo, 'prompt', 'AGENTS.md'), 'utf8').trim().length > 0 } catch { hasSharedPrompt = false }
+  // 共享根提示非空时不再上传旧分区 prompt/<lane>/AGENTS.md（它是镜像遗留，重传会让另一台机器误拉）
+  const files = listLocalFiles(localRepo).filter((rel) => !(hasSharedPrompt && /^prompt\/(?:darwin|win32|linux)\/AGENTS.md$/.test(rel)))
   if (typeof onProgress === 'function') {
     try { onProgress({ phase: 'scan', done: 0, total: files.length, uploaded: 0, skipped: 0, errors: 0 }) } catch { }
   }
@@ -958,21 +1005,260 @@ function readLocalSettings(dshHome) {
 
 export async function deletePrefixes(w, prefixes = []) {
   const clean = [...new Set((prefixes || []).map((p) => String(p || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean))]
-  const deleted = [], errors = []
-  if (!w.enabled || !clean.length) return { ok: true, deleted, errors }
+  const deleted = [], errors = [], remaining = []
+  if (!w.enabled || !clean.length) return { ok: true, deleted, errors, remaining }
   for (const p of clean) {
-    if (!isSafeRemoteRel(p)) { errors.push(`${p}: 越界路径，已拒绝`); continue }
+    if (!isSafeRemoteRel(p)) errors.push(`${p}: 越界路径，已拒绝`)
   }
   const remoteMeta = await listRemoteMeta(w, '')
-  const keys = [...remoteMeta.keys()]
-  for (const k of keys) {
-    if (clean.some((p) => k === p || k.startsWith(p + '/'))) {
-      const r = await deleteRemote(w, k)
-      if (r.ok) deleted.push(k)
-      else errors.push(`${k}: ${r.error || r.status}`)
+  const keys = remoteMeta ? [...remoteMeta.keys()] : []
+  for (const p of clean) {
+    if (!isSafeRemoteRel(p)) continue
+    // 按前缀维度确认完成：只有该前缀下每个命中的远端文件都删成功（或远端本来就没有）才从队列移除；
+    // 任一文件 DELETE 失败（403/500/超时）都把该前缀保留进 remaining，供下次推送重试。
+    let failedHere = false
+    for (const k of keys) {
+      if (k === p || k.startsWith(p + '/')) {
+        try {
+          const r = await deleteRemote(w, k)
+          if (r && r.ok) deleted.push(k)
+          else { failedHere = true; errors.push(`${k}: ${(r && (r.error || r.status)) || 'DELETE 失败'}`) }
+        } catch (e) { failedHere = true; errors.push(`${k}: ${(e && e.message) || e}`) }
+      }
     }
+    if (failedHere) remaining.push(p)
   }
-  return { ok: errors.length === 0, deleted, errors }
+  return { ok: errors.length === 0, deleted, errors, remaining }
+}
+
+/** 把 WebDAV 删除队列按「剩余未完成前缀」原子写回（全完成则删除文件，不丢失败项）。 */
+export function writeCloudDeletePrefixes(dshHome, remaining) {
+  if (!dshHome) return
+  const pf = join(dshHome, 'config-sync-delete-cloud.json')
+  const list = [...new Set((remaining || []).map((x) => String(x || '').trim()).filter(Boolean))]
+  try {
+    if (!list.length) { rmSync(pf, { force: true }); return }
+    mkdirSync(dshHome, { recursive: true })
+    const tmp = `${pf}.tmp`
+    writeFileSync(tmp, JSON.stringify({ prefixes: list }, null, 2) + '\n', 'utf8')
+    renameSync(tmp, pf)
+  } catch { /* 写回失败下次仍按旧队列重试，安全 */ }
+}
+
+const MIGRATION_QUEUE_NAME = 'config-sync-migration-cleanup.json'
+
+function normalizeMigrationItem(it) {
+  if (!it || typeof it !== 'object') return null
+  const rel = String(it.rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!rel || !isSafeRemoteRel(rel)) return null
+  const cleanList = (arr) => [...new Set((Array.isArray(arr) ? arr : []).map((x) => String(x || '').replace(/\\/g, '/').trim()).filter((x) => x && isSafeRemoteRel(x)))]
+  const files = cleanList(it.files)
+  const targets = cleanList(it.targets)
+  if (!targets.length) return null
+  return {
+    rel,
+    kind: String(it.kind || 'file'),
+    lane: String(it.lane || ''),
+    targets,
+    files: files.length ? files : [rel],
+  }
+}
+
+/** 读迁移后旧分区清理队列（独立与用户主动「删除云端副本」队列 config-sync-delete-cloud.json）。 */
+export function readMigrationCleanupQueue(dshHome) {
+  if (!dshHome) return []
+  try {
+    const obj = JSON.parse(readFileSync(join(dshHome, MIGRATION_QUEUE_NAME), 'utf8').replace(/^\uFEFF/, ''))
+    const list = Array.isArray(obj && obj.items) ? obj.items : []
+    const byRel = new Map()
+    for (const raw of list) {
+      const it = normalizeMigrationItem(raw)
+      if (!it) continue
+      const prev = byRel.get(it.rel)
+      if (!prev) { byRel.set(it.rel, it); continue }
+      prev.targets = [...new Set([...prev.targets, ...it.targets])]
+      prev.files = [...new Set([...prev.files, ...it.files])]
+      if (prev.kind !== it.kind && (it.kind === 'prompt-lane')) { prev.kind = it.kind; prev.lane = it.lane }
+    }
+    return [...byRel.values()]
+  } catch { return [] }
+}
+
+/** 原子写迁移清理队列；items 为空时删除队列文件（表示迁移完成）。 */
+export function writeMigrationCleanupQueue(dshHome, items) {
+  if (!dshHome) return
+  const p = join(dshHome, MIGRATION_QUEUE_NAME)
+  const clean = (items || []).map(normalizeMigrationItem).filter(Boolean)
+  try {
+    if (!clean.length) { rmSync(p, { force: true }); return }
+    mkdirSync(dshHome, { recursive: true })
+    const tmp = `${p}.tmp`
+    writeFileSync(tmp, JSON.stringify({ items: clean }, null, 2) + '\n', 'utf8')
+    renameSync(tmp, p)
+  } catch { /* 写失败时保留内存中旧文件不被截断 */ }
+}
+
+/** 迁移清理入队（按 rel 合并，不丢已有 files/targets）。 */
+export function addMigrationCleanup(dshHome, item) {
+  const one = normalizeMigrationItem(item)
+  if (!one || !dshHome) return
+  writeMigrationCleanupQueue(dshHome, [...readMigrationCleanupQueue(dshHome), one])
+}
+
+/** 普通文本/结构化文件的保守包含判定：旧文件的每个有效行都能在目标文本里找到才算已迁移。 */
+export function defaultTreeContentIncluded(oldText, targetTexts) {
+  const normLines = (s) => String(s || '').replace(/\r\n/g, '\n').split('\n').map((l) => l.trim()).filter((l) => l && !/^[{}\[\],]+$/.test(l))
+  const hay = String(Array.isArray(targetTexts) ? targetTexts.join('\n') : '').replace(/\r\n/g, '\n')
+  const needles = normLines(oldText)
+  if (!needles.length) return true
+  return needles.every((l) => hay.includes(l))
+}
+
+let _pmModPromise = null
+function loadPromptMergeModule() {
+  if (!_pmModPromise) {
+    const pmPath = fileURLToPath(new URL('./prompt-merge.mjs', import.meta.url))
+    _pmModPromise = existsSync(pmPath) ? import(pathToFileURL(pmPath).href).catch(() => null) : Promise.resolve(null)
+  }
+  return _pmModPromise
+}
+
+/**
+ * 提示词旧分区内容等价校验：只有当旧分区有效正文已包含在新共享根对应平台段里才算无损迁移；
+ * 共享根对应段非空但内容不同（未并入旧分区）时返回 false，旧分区保留不删。
+ */
+export async function verifyPromptLaneContent(oldText, sharedText, lane) {
+  const norm = (s) => String(s || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\\/g, '/').trim()
+  const pm = await loadPromptMergeModule()
+  if (pm && typeof pm.parsePromptSections === 'function') {
+    const lk = String(lane || '').trim() || 'common'
+    const oldS = pm.parsePromptSections(String(oldText || ''), { fallbackPlatform: lk }).sections
+    const shS = pm.parsePromptSections(String(sharedText || ''), { fallbackPlatform: lk }).sections
+    const oldBody = norm(oldS && oldS[lk])
+    if (!oldBody) return true
+    const shBody = norm(shS && shS[lk])
+    return shBody.includes(oldBody)
+  }
+  const ob = norm(oldText)
+  if (!ob) return true
+  return norm(sharedText).includes(ob)
+}
+
+/** 带 HTTP 状态码读取远端文件：区分 404（已不存在=无需再删）与网络/500 失败（必须保留待重试）。 */
+async function readRemoteWithStatus(w, relPath) {
+  try {
+    const res = await request(remoteUrlFor(w, relPath), w, {}, 60000)
+    if (res.status === 404 || res.status === 204) return { status: 404, buf: null }
+    if (!res.ok) return { status: res.status, buf: null }
+    const buf = Buffer.from(await withBodyTimeout(res.arrayBuffer(), 60000, '迁移校验读取'))
+    return { status: 200, buf }
+  } catch {
+    return { status: 0, buf: null }
+  }
+}
+
+/**
+ * 迁移后旧分区清理（上传之后调用，与 deleteCloud 用户队列完全分离）。
+ *
+ * 对每个迁移项独立执行三道闸：
+ *   1. 本地替换目标存在，且**从服务端重新 GET 读取**的字节 sha256 与本地完全一致（证明新根已真实落盘）；
+ *   2. 远端旧文件内容已被替换目标包含/等价（prompt-lane 按平台段解析校验），不等价则保留并报告差异；
+ *   3. 只有前两道都过才 DELETE，且逐项确认结果：成功（或 404 已不存在）才移出队列，失败/差异保留留队重试。
+ */
+export async function processMigrationCleanup(w, dshHome, repoRoot, opts = {}) {
+  const items = readMigrationCleanupQueue(dshHome)
+  const out = { ok: true, completed: 0, keptDivergent: [], pending: [], deleted: [], errors: [], pendingNotes: [], lines: [] }
+  if (!w || !w.enabled || !items.length) {
+    if (!items.length && w && w.enabled) out.lines.push('迁移清理结论：迁移完成（无待清理旧分区副本）')
+    return out
+  }
+  const nextItems = []
+  for (const item of items) {
+    const uniqFiles = [...new Set((item.files || []).map((f) => String(f || '').replace(/\\/g, '/')).filter(Boolean))]
+    const presentEntries = []
+    const readFailFiles = []
+    for (const f of uniqFiles) {
+      if (!isSafeRemoteRel(f)) continue
+      const rr = await readRemoteWithStatus(w, f)
+      if (rr.status === 404) continue // 远端已经没有这份旧文件：目标已达成
+      if (rr.status !== 200 || !rr.buf) {
+        readFailFiles.push(f)
+        out.errors.push(`${f}: 删除前读取远端旧文件失败（HTTP ${rr.status}），保留待重试`)
+        continue
+      }
+      presentEntries.push({ f, buf: rr.buf })
+    }
+    if (presentEntries.length === 0) {
+      if (readFailFiles.length === 0) { out.completed += 1; continue }
+      nextItems.push({ ...item, files: readFailFiles })
+      continue
+    }
+
+    // 第 1 道闸：本地目标存在 + 服务端回读字节哈希与本地完全一致
+    const targetTexts = new Map()
+    let targetsOk = true
+    let targetReason = ''
+    for (const t of item.targets) {
+      if (!isSafeRemoteRel(t)) { targetsOk = false; targetReason = `目标路径越界 ${t}`; break }
+      const localFull = join(repoRoot, fromRepoRel(t))
+      if (!existsSync(localFull)) { targetsOk = false; targetReason = `本地替换目标缺失 ${t}`; break }
+      let locBuf
+      try { locBuf = readFileSync(localFull) } catch { targetsOk = false; targetReason = `本地替换目标读不出 ${t}`; break }
+      const srv = await readRemoteWithStatus(w, t)
+      if (srv.status !== 200 || !srv.buf || contentHash(srv.buf) !== contentHash(locBuf)) {
+        targetsOk = false
+        targetReason = `云端替换目标未写入或字节校验不一致 ${t}`
+        break
+      }
+      targetTexts.set(t, srv.buf.toString('utf8'))
+    }
+    if (!targetsOk) {
+      out.pendingNotes.push(`${item.rel}: ${targetReason}（旧副本保留）`)
+      nextItems.push({ ...item, files: [...new Set([...readFailFiles, ...uniqFiles.filter((f) => isSafeRemoteRel(f))])] })
+      continue
+    }
+
+    const keepFiles = []
+    for (const { f, buf } of presentEntries) {
+      const oldText = buf.toString('utf8')
+      let contentOk
+      if (item.kind === 'prompt-lane' && item.lane && f.startsWith(`prompt/${item.lane}/`)) {
+        contentOk = await verifyPromptLaneContent(oldText, targetTexts.get(item.targets[0]) || '', item.lane)
+      } else if (typeof opts.verifyTreeFile === 'function') {
+        try { contentOk = await opts.verifyTreeFile(f, oldText, [...targetTexts.values()]) } catch { contentOk = false }
+      } else {
+        contentOk = defaultTreeContentIncluded(oldText, [...targetTexts.values()])
+      }
+      if (!contentOk) {
+        keepFiles.push(f)
+        out.keptDivergent.push(f)
+        continue
+      }
+      try {
+        const r = await deleteRemote(w, f)
+        if (r && r.ok) out.deleted.push(f)
+        else { keepFiles.push(f); out.errors.push(`${f}: ${(r && (r.error || r.status)) || 'DELETE 失败'}`) }
+      } catch (e) {
+        keepFiles.push(f)
+        out.errors.push(`${f}: ${(e && e.message) || e}`)
+      }
+    }
+    const finalRemain = [...new Set([...readFailFiles, ...keepFiles])]
+    if (finalRemain.length === 0) out.completed += 1
+    else nextItems.push({ ...item, files: finalRemain })
+  }
+
+  writeMigrationCleanupQueue(dshHome, nextItems)
+  out.pending = nextItems.map((x) => x.rel)
+  out.ok = nextItems.length === 0 && out.errors.length === 0
+  out.lines.push(`迁移清理：已确认完成 ${out.completed} 项（替换目标已在云端回读校验一致后清理）`)
+  if (out.keptDivergent.length) out.lines.push(`迁移清理：差异保留 ${out.keptDivergent.length} 个旧文件（内容与共享目标不等价，未自动删除，远端原文仍可恢复）`)
+  if (out.pendingNotes.length) out.lines.push(`迁移清理：替换未就绪/校验未过 ${out.pendingNotes.length} 项（旧副本保留待重试）`)
+  if (out.errors.length) out.lines.push(`迁移清理：删除/读取失败待重试 ${out.errors.length} 条（失败项保留在迁移队列，未提前丢弃）`)
+  out.lines.push(nextItems.length === 0
+    ? '迁移清理结论：迁移完成'
+    : `迁移清理结论：部分完成，剩余 ${nextItems.length} 项保留在队列（旧副本均保留在云端）`)
+  return out
 }
 
 /** 云端必须被清掉的「历史脏数据」前缀：新版不再同步的浏览器剖面（含 Login Data / Cookies）。 */
@@ -993,6 +1279,22 @@ export async function purgeStaleLocksFromCloud(w) {
     if (!/(^|\/)session\.lock$/.test(String(k))) continue
     const r = await deleteRemote(w, k)
     if (r && r.ok) deleted.push(k)
+    else errors.push(`${k}: ${(r && (r.error || r.status)) || '删除失败'}`)
+  }
+  return { ok: errors.length === 0, deleted, errors }
+}
+
+/** 清掉老版本上传到云端的 `.conflict-<ts>` 镜像留底副本（按精确后缀删，不动正常配置）。 */
+export async function purgeConflictBackupsFromCloud(w) {
+  const deleted = [], errors = []
+  if (!w || !w.enabled) return { ok: true, deleted, errors }
+  const meta = await listRemoteMeta(w, '')
+  if (!meta || typeof meta.keys !== 'function') return { ok: true, deleted, errors }
+  for (const k of meta.keys()) {
+    const name = String(k).split('/').pop()
+    if (!isConflictBackupName(name) || !isSafeRemoteRel(String(k))) continue
+    const r = await deleteRemote(w, String(k))
+    if (r && r.ok) deleted.push(String(k))
     else errors.push(`${k}: ${(r && (r.error || r.status)) || '删除失败'}`)
   }
   return { ok: errors.length === 0, deleted, errors }
@@ -1037,6 +1339,10 @@ export async function runWebdavCli(argv) {
     // 原来只在最后统一打前 20 条 —— 一旦中途被停止/崩掉，用户拿到的日志完全无法定位。
     // 按「原因文本」去重后限量打印：同一个 401/429 刷几千遍没有意义，不同原因才值得看。
     const reasonState = { seen: new Set(), lines: 0 }
+    // PowerShell sync.ps1 的 WebDAV 上传也走这里：先把镜像里 .conflict-* 留底归档到 backups（不删除原文）再上传
+    const arch = archiveLocalConflictBackups(repoRoot, dshHome)
+    if (arch.moved.length) console.log(`本地镜像清理：已把 ${arch.moved.length} 个 .conflict-* 留底副本移到备份目录（不上传）`)
+    for (const e of arch.errors) console.error(`  [!] ${e}`)
     const r = await uploadRepo(w, repoRoot, {
       onProgress: (p) => {
         for (const line of uploadProgressLines(p, reasonState)) {
@@ -1053,6 +1359,15 @@ export async function runWebdavCli(argv) {
       const lockPurge = await purgeStaleLocksFromCloud(w)
       if (purge.deleted.length) console.log(`云端清理：删除 ${purge.deleted.length} 个历史文件（浏览器剖面）`)
       if (lockPurge.deleted.length) console.log(`云端清理：删除 ${lockPurge.deleted.length} 个历史 session.lock（陈旧锁）`)
+      const cfPurge = await purgeConflictBackupsFromCloud(w)
+      if (cfPurge.deleted.length) console.log(`云端清理：删除 ${cfPurge.deleted.length} 个历史 .conflict-* 留底副本（非配置内容）`)
+      for (const e of cfPurge.errors) console.error(`  [!] ${e}`)
+      // 迁移清理放在 upload 之后，并在 processMigrationCleanup 内逐个回读目标 sha256 验证通过才删旧文件
+      if (!r.ok) console.log('迁移清理提示：本次上传有错误，未通过目标字节回读验证的旧分区一律保留不删')
+      const mig = await processMigrationCleanup(w, dshHome, repoRoot)
+      for (const line of mig.lines) console.log(line)
+      for (const e of mig.errors) console.error(`  [!] 迁移清理：${e}`)
+      for (const p of mig.pendingNotes.slice(0, 5)) console.log(`  [i] ${p}`)
     } catch (e) {
       console.error(`  [!] 云端清理没跑完（不影响上面的上传结果）：${(e && e.message) || e}`)
     }
@@ -1085,7 +1400,10 @@ export async function runWebdavCli(argv) {
     if (r.deleted.length || r.errors.length) {
       console.log(`WebDAV 清理云端未勾选副本：删除 ${r.deleted.length} · 错误 ${r.errors.length}`)
     }
+    // 只移除已删成功的前缀，失败项写回队列下次重试（不提前清空）
+    writeCloudDeletePrefixes(dshHome, r.remaining || [])
     for (const e of r.errors.slice(0, 20)) console.error(`  [!] ${e}`)
+    if ((r.remaining || []).length) console.log(`  [i] 删除云端副本有 ${r.remaining.length} 条前缀未删成功，已保留队列下次重试`)
     return r.ok ? 0 : 1
   }
   return 2

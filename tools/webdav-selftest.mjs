@@ -18,6 +18,7 @@
  */
 import http from 'node:http'
 import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from 'node:fs'
@@ -27,6 +28,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   downloadRepo, normalizeWebdav, secretSkipReason, testConnection, uploadRepo,
+  listLocalFiles, archiveLocalConflictBackups, purgeConflictBackupsFromCloud,
+  processMigrationCleanup, readMigrationCleanupQueue, addMigrationCleanup,
+  verifyPromptLaneContent, deletePrefixes, writeCloudDeletePrefixes, runWebdavCli,
 } from '../runtime/webdav.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -57,6 +61,8 @@ const sha = (buf) => createHash('sha256').update(buf).digest('hex')
 function startDav(root) {
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   const stats = { propfind: 0, mkcol: 0, put: 0, get: 0 }
+  const faults = { putRel: null, putStatus: 500, dropRel: null, deleteRel: null, deleteStatus: 500 }
+  const ops = []
 
   function resolveReqPath(rawUrl) {
     const p = decodeURIComponent(new URL(rawUrl, 'http://x').pathname)
@@ -84,6 +90,8 @@ function startDav(root) {
     if (rel === null) { res.writeHead(400); res.end('bad path'); return }
     const abs = join(root, rel)
     const method = String(req.method || '').toUpperCase()
+    const relSlash = rel.split(sep).join('/')
+    ops.push(`${method} ${relSlash}`)
 
     if (method === 'OPTIONS') {
       res.writeHead(200, { DAV: '1,2', Allow: 'OPTIONS,PROPFIND,MKCOL,PUT,GET,HEAD,DELETE' })
@@ -115,6 +123,8 @@ function startDav(root) {
     }
     if (method === 'PUT') {
       stats.put += 1
+      if (faults.dropRel && relSlash === faults.dropRel) { try { req.socket.destroy() } catch { } return }
+      if (faults.putRel && relSlash === faults.putRel) { req.resume(); res.writeHead(faults.putStatus); res.end('injected PUT failure'); return }
       const chunks = []
       req.on('data', (c) => chunks.push(c))
       req.on('end', () => {
@@ -133,6 +143,7 @@ function startDav(root) {
       return
     }
     if (method === 'DELETE') {
+      if (faults.deleteRel && relSlash === faults.deleteRel) { res.writeHead(faults.deleteStatus); res.end('injected DELETE failure'); return }
       if (!existsSync(abs) || statSync(abs).isDirectory()) { res.writeHead(404); res.end(); return }
       rmSync(abs)
       res.writeHead(204); res.end()
@@ -146,7 +157,7 @@ function startDav(root) {
       const { port } = server.address()
       resolve({
         url: `http://127.0.0.1:${port}/dav`,
-        stats,
+        stats, faults, ops,
         close: () => new Promise((r) => server.close(() => r())),
       })
     })
@@ -328,6 +339,262 @@ try {
       uploadProgressLines({ phase: 'upload', done: i, total: 9, uploaded: 0, skipped: 0, errors: 1, lastError: `f.txt: 原因${i}` }, st)
     }
     check('失败原因最多 12 条（够定位、又不淹没日志）', st.lines === 12, `实际 ${st.lines}`)
+  }
+
+  // 10) `.conflict-<ts>` 镜像留底：不上传、本地归档不丢字节、云端历史清理不误伤正常文件
+  {
+    const wCf = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'cf-clean', syncMode: 'webdav' })
+    const repoCf = join(stage, 'repoCf')
+    put(repoCf, 'prompt/AGENTS.md', '# clean cloud v1\n')
+    put(repoCf, 'settings/conflict-notes.json', '{"keep":true}\n') // 名字含 conflict 但非 .conflict-<ts>，必须正常上传
+    const upBase = await uploadRepo(wCf, repoCf)
+    check('.conflict 测试基线：正常文件上传成功', upBase.ok === true, upBase.errors.join('; '))
+
+    // 在本地镜像里制造历史留底副本（与 downloadRepo 冲突时生成的格式一致），外加云端历史脏数据
+    put(repoCf, 'prompt/AGENTS.md.conflict-1797430048092', '# mirror leftover 1\n')
+    put(repoCf, 'settings/x.json.conflict-1797430049189', '{"old":true}\n')
+    mkdirSync(join(davRoot, 'cf-clean', 'settings'), { recursive: true })
+    writeFileSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1795884400711'), 'cloud junk 1')
+    writeFileSync(join(davRoot, 'cf-clean', 'settings', 'y.json.conflict-1795884400999'), 'cloud junk 2')
+
+    // ① 只跑上传（未归档）：.conflict-* 也绝不能上云，而正常含 conflict 字样的文件要传
+    const upFiltered = await uploadRepo(wCf, repoCf)
+    check('上传扫描排除 .conflict-*（同时不误伤 settings/conflict-notes.json）',
+      upFiltered.ok === true
+      && listLocalFiles(repoCf).includes('settings/conflict-notes.json')
+      && !listLocalFiles(repoCf).some((rel) => /\.conflict-\d+$/.test(rel))
+      && !existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1797430048092'))
+      && !existsSync(join(davRoot, 'cf-clean', 'settings', 'x.json.conflict-1797430049189')),
+      `uploaded=${JSON.stringify(upFiltered.uploaded)} errors=${JSON.stringify(upFiltered.errors)}`)
+
+    // ② 清云端历史脏副本：只删 .conflict-<ts>，不动正常文件与 conflict-notes.json
+    const cfPurge = await purgeConflictBackupsFromCloud(wCf)
+    check('云端历史 .conflict-* 被精确清掉，正常配置保留',
+      cfPurge.ok === true && cfPurge.deleted.length === 2
+      && !existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md.conflict-1795884400711'))
+      && !existsSync(join(davRoot, 'cf-clean', 'settings', 'y.json.conflict-1795884400999'))
+      && existsSync(join(davRoot, 'cf-clean', 'prompt', 'AGENTS.md'))
+      && existsSync(join(davRoot, 'cf-clean', 'settings', 'conflict-notes.json')),
+      `deleted=${JSON.stringify(cfPurge.deleted)} errors=${JSON.stringify(cfPurge.errors)}`)
+
+    // ③ 本地归档：副本移到 backups/webdav-mirror-conflicts 且字节不变，镜像目录清干净，重复执行幂等
+    const fakeHome = join(stage, 'fakeHomeCf')
+    const arch1 = archiveLocalConflictBackups(repoCf, fakeHome)
+    const arch2 = archiveLocalConflictBackups(repoCf, fakeHome)
+    const archivedA = join(fakeHome, 'backups', 'webdav-mirror-conflicts', 'prompt', 'AGENTS.md.conflict-1797430048092')
+    const archivedB = join(fakeHome, 'backups', 'webdav-mirror-conflicts', 'settings', 'x.json.conflict-1797430049189')
+    check('本地镜像 .conflict-* 归档到 backups 保留原文且幂等',
+      arch1.moved.length === 2 && arch2.moved.length === 0 && arch1.errors.length === 0
+      && existsSync(archivedA) && String(readFileSync(archivedA, 'utf8')) === '# mirror leftover 1\n'
+      && existsSync(archivedB) && String(readFileSync(archivedB, 'utf8')) === '{"old":true}\n'
+      && !existsSync(join(repoCf, 'prompt', 'AGENTS.md.conflict-1797430048092'))
+      && existsSync(join(repoCf, 'settings', 'conflict-notes.json')),
+      `moved1=${JSON.stringify(arch1.moved)} errors=${JSON.stringify(arch1.errors)}`)
+
+    // ④ uploadRepo 过滤共享根已就绪时的旧分区 prompt/<lane>/AGENTS.md（无共享根时仍允许旧分区迁移兜底）
+    const wLane = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'lane-clean', syncMode: 'webdav' })
+    const repoLane = join(stage, 'repoLane')
+    put(repoLane, 'prompt/AGENTS.md', 'shared root prompt')
+    put(repoLane, 'prompt/darwin/AGENTS.md', 'stale legacy prompt')
+    await uploadRepo(wLane, repoLane)
+    const repoLaneOnlyReal = join(stage, 'repoLaneOnlyReal')
+    put(repoLaneOnlyReal, 'prompt/win32/AGENTS.md', 'legacy only prompt')
+    await uploadRepo(wLane, repoLaneOnlyReal)
+    check('共享根非空时旧分区提示不重复上传，无共享根时旧分区仍可兜底上传',
+      existsSync(join(davRoot, 'lane-clean', 'prompt', 'AGENTS.md'))
+      && !existsSync(join(davRoot, 'lane-clean', 'prompt', 'darwin', 'AGENTS.md'))
+      && existsSync(join(davRoot, 'lane-clean', 'prompt', 'win32', 'AGENTS.md')))
+
+    // ⑤ PowerShell sync.ps1 实际调用的 runWebdavCli('upload')：归档本地 .conflict-* 并清云端历史 .conflict-*
+    const cliHome = join(stage, 'cliHome')
+    mkdirSync(cliHome, { recursive: true })
+    writeFileSync(join(cliHome, 'dsh-config-sync.json'), JSON.stringify({ webdavUrl: dav.url, webdavDir: 'cf-cli', syncMode: 'webdav' }))
+    const cliRepo = join(stage, 'cliRepo')
+    put(cliRepo, 'prompt/AGENTS.md', 'cli shared prompt')
+    await uploadRepo(normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'cf-cli', syncMode: 'webdav' }), cliRepo)
+    put(cliRepo, 'settings/m.json.conflict-1234567890123', '{"leftover":1}\n')
+    writeFileSync(join(davRoot, 'cf-cli', 'prompt', 'old.conflict-1234567890999'), 'cloud old conflict')
+    process.env.DSH_SYNC_ALLOW_INSECURE = '1'
+    let cliCode = -1
+    try { cliCode = await runWebdavCli(['upload', '-DshHome', cliHome, '-RepoRoot', cliRepo]) } finally { delete process.env.DSH_SYNC_ALLOW_INSECURE }
+    check('runWebdavCli upload：归档本地 .conflict-* 到 backups 并清掉云端历史 .conflict-*',
+      cliCode === 0
+      && !existsSync(join(cliRepo, 'settings', 'm.json.conflict-1234567890123'))
+      && String(readFileSync(join(cliHome, 'backups', 'webdav-mirror-conflicts', 'settings', 'm.json.conflict-1234567890123'), 'utf8')) === '{"leftover":1}\n'
+      && !existsSync(join(davRoot, 'cf-cli', 'prompt', 'old.conflict-1234567890999'))
+      && !existsSync(join(davRoot, 'cf-cli', 'settings', 'm.json.conflict-1234567890123'))
+      && String(readFileSync(join(davRoot, 'cf-cli', 'prompt', 'AGENTS.md'), 'utf8')) === 'cli shared prompt',
+      `code=${cliCode}`)
+  }
+
+  // 11) issue #39 故障注入：迁移清理先保证替换目标在云端回读验证一致且内容等价，再删远端旧来源；失败留队可重试
+  {
+    const wd39 = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'mig-39', syncMode: 'webdav' })
+    process.env.DSH_SYNC_ALLOW_INSECURE = '1'
+    const seedCloudRel = (dir, rel, text) => {
+      const p = join(dir, rel)
+      mkdirSync(dirname(p), { recursive: true })
+      writeFileSync(p, text, 'utf8')
+    }
+    const davSub = (dir) => join(davRoot, dir)
+    const collectLogs = async (fn) => {
+      const lines = []
+      const origLog = console.log, origErr = console.error
+      console.log = (...a) => { lines.push(a.join(' ')) }
+      console.error = (...a) => { lines.push(a.join(' ')) }
+      try { const r = await fn(); return { r, lines } } finally { console.log = origLog; console.error = origErr }
+    }
+
+    // Case A1: 替换目标 PUT 500 失败 → 旧分区一个 DELETE 都不发、远端原文不变、队列保留、摘要不是迁移完成
+    const hA = join(stage, 'mig-hA')
+    mkdirSync(hA, { recursive: true })
+    writeFileSync(join(hA, 'dsh-config-sync.json'), JSON.stringify({ webdavUrl: dav.url, webdavDir: 'mig-39', syncMode: 'webdav' }))
+    seedCloudRel(davSub('mig-39'), 'prompt/AGENTS.md', 'OLD_SHARED_ROOT')
+    const oldLaneText = 'LEGACY_MAC_ONLY_MARKER_BODY'
+    seedCloudRel(davSub('mig-39'), 'prompt/darwin/AGENTS.md', oldLaneText)
+    const rA = join(stage, 'mig-rA')
+    put(rA, 'prompt/AGENTS.md', 'NEW_SHARED_ROOT\n' + oldLaneText + '\n')
+    addMigrationCleanup(hA, { rel: 'prompt/darwin/AGENTS.md', kind: 'prompt-lane', lane: 'darwin', targets: ['prompt/AGENTS.md'], files: ['prompt/darwin/AGENTS.md'] })
+
+    dav.ops.length = 0
+    dav.faults.putRel = 'mig-39/prompt/AGENTS.md'
+    dav.faults.putStatus = 500
+    const failRun = await collectLogs(() => runWebdavCli(['upload', '-DshHome', hA, '-RepoRoot', rA]))
+    check('issue #39 A1 替换上传失败：不发任何旧分区 DELETE，远端原文与哈希保留，队列不清，摘要如实报失败/保留',
+      failRun.r === 1
+      && !dav.ops.some((o) => o === 'DELETE mig-39/prompt/darwin/AGENTS.md')
+      && String(readFileSync(join(davSub('mig-39'), 'prompt/darwin/AGENTS.md'), 'utf8')) === oldLaneText
+      && readMigrationCleanupQueue(hA).length === 1
+      && !failRun.lines.some((l) => l.includes('迁移清理结论：迁移完成')),
+      `code=${failRun.r} delOps=${dav.ops.filter((o) => o.startsWith('DELETE')).join(',')} queue=${readMigrationCleanupQueue(hA).length}`)
+
+    // Case A1b: 连接中断（socket 直接断开）注入 → 同样保留旧副本与队列
+    dav.faults.putRel = null
+    dav.faults.dropRel = 'mig-39/prompt/AGENTS.md'
+    dav.ops.length = 0
+    const dropRun = await collectLogs(() => runWebdavCli(['upload', '-DshHome', hA, '-RepoRoot', rA]))
+    check('issue #39 A1b 上传连接中断：旧远端副本仍完整且迁移队列未丢',
+      dropRun.r === 1 && !dav.ops.some((o) => o === 'DELETE mig-39/prompt/darwin/AGENTS.md')
+      && existsSync(join(davSub('mig-39'), 'prompt/darwin/AGENTS.md'))
+      && readMigrationCleanupQueue(hA).length === 1)
+    dav.faults.dropRel = null
+
+    // Case A2: 上传恢复 → 共享根先 PUT 并成功，随后 GET 回读校验 sha256 通过，最后才 DELETE 旧分区；再跑幂等
+    dav.ops.length = 0
+    const okRun = await collectLogs(() => runWebdavCli(['upload', '-DshHome', hA, '-RepoRoot', rA]))
+    const putIdx = dav.ops.indexOf('PUT mig-39/prompt/AGENTS.md')
+    const delIdx = dav.ops.indexOf('DELETE mig-39/prompt/darwin/AGENTS.md')
+    const lastGetBeforeDel = dav.ops.map((o, i) => (i < delIdx && o === 'GET mig-39/prompt/AGENTS.md' ? i : -1)).filter((i) => i >= 0).pop()
+    check('issue #39 A2 恢复后先上传共享根再回读验证后才删旧分区，且重复推送幂等收敛',
+      okRun.r === 0 && putIdx >= 0 && delIdx > putIdx && typeof lastGetBeforeDel === 'number' && lastGetBeforeDel > putIdx
+      && !existsSync(join(davSub('mig-39'), 'prompt/darwin/AGENTS.md'))
+      && readMigrationCleanupQueue(hA).length === 0
+      && okRun.lines.some((l) => l.includes('迁移清理结论：迁移完成')),
+      `put=${putIdx} get=${lastGetBeforeDel} del=${delIdx} lines=${okRun.lines.filter((l) => l.includes('迁移')).join(' | ')}`)
+    const againRun = await collectLogs(() => runWebdavCli(['upload', '-DshHome', hA, '-RepoRoot', rA]))
+    check('issue #39 A2b 成功后再次上传幂等（不复活旧分区、无报错）',
+      againRun.r === 0 && !existsSync(join(davSub('mig-39'), 'prompt/darwin/AGENTS.md'))
+      && String(readFileSync(join(davSub('mig-39'), 'prompt/AGENTS.md'), 'utf8')) === String(readFileSync(join(rA, 'prompt/AGENTS.md'), 'utf8')))
+
+    // Case B: 内容分歧（共享根 darwin 段非空且未含旧分区独有内容）→ 保留旧分区与原文，用户合并收敛后再清
+    const divOld = 'LEGACY_DIVERGENT_ONLY_MARK'
+    const hB2 = join(stage, 'mig-hB2')
+    mkdirSync(hB2, { recursive: true })
+    const davSubB = davSub('mig-divb')
+    seedCloudRel(davSubB, 'prompt/AGENTS.md', 'SHARED_DARWIN_DIVERGENT_TEXT')
+    seedCloudRel(davSubB, 'prompt/darwin/AGENTS.md', divOld)
+    const rB2 = join(stage, 'mig-rB2')
+    put(rB2, 'prompt/AGENTS.md', 'SHARED_DARWIN_DIVERGENT_TEXT\n')
+    // 让云端已有共享根与本地目标逐字节一致（等价于此前已成功上传），从而进入第 2 道「旧分区内容是否已包含」闸
+    writeFileSync(join(davSubB, 'prompt', 'AGENTS.md'), 'SHARED_DARWIN_DIVERGENT_TEXT\n')
+    writeMigrationCleanupForTest(hB2, [{ rel: 'prompt/darwin/AGENTS.md', kind: 'prompt-lane', lane: 'darwin', targets: ['prompt/AGENTS.md'], files: ['prompt/darwin/AGENTS.md'] }])
+    function writeMigrationCleanupForTest(homeDir, items) {
+      writeFileSync(join(homeDir, 'config-sync-migration-cleanup.json'), JSON.stringify({ items }, null, 2))
+    }
+    const wDivB = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'mig-divb', syncMode: 'webdav' })
+    const migB1 = await processMigrationCleanup(wDivB, hB2, rB2)
+    check('issue #39 B1 共享根段非空但不含旧分区独有内容：保留旧远端文件并报告差异，不误报迁移完成',
+      migB1.ok === false && migB1.keptDivergent.includes('prompt/darwin/AGENTS.md')
+      && String(readFileSync(join(davSubB, 'prompt', 'darwin', 'AGENTS.md'), 'utf8')) === divOld
+      && readMigrationCleanupQueue(hB2).length === 1
+      && !migB1.lines.some((l) => l.includes('迁移清理结论：迁移完成')),
+      JSON.stringify({ ok: migB1.ok, kept: migB1.keptDivergent, lines: migB1.lines }))
+    // 合并使内容无损后再次执行 → 清理成功
+    put(rB2, 'prompt/AGENTS.md', 'SHARED_DARWIN_DIVERGENT_TEXT\n' + divOld + '\n')
+    await uploadRepo(wDivB, rB2)
+    const migB2 = await processMigrationCleanup(wDivB, hB2, rB2)
+    check('issue #39 B2 分歧内容进入共享根后再次清理 → 旧分区删除且队列清空',
+      migB2.ok === true && !existsSync(join(davSubB, 'prompt', 'darwin', 'AGENTS.md')) && readMigrationCleanupQueue(hB2).length === 0,
+      JSON.stringify(migB2.lines))
+
+    // Case C: 多文件迁移项里一个文件 DELETE 403 失败 → 只删成功的、失败项留在队列、重试收敛
+    const hC = join(stage, 'mig-hC'), rC = join(stage, 'mig-rC'), wC = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'mig-c', syncMode: 'webdav' })
+    mkdirSync(hC, { recursive: true })
+    put(rC, 'profile/a.json', '{"a":1}\n')
+    put(rC, 'profile/b.json', '{"b":2}\n')
+    await uploadRepo(wC, rC)
+    const davSubC = davSub('mig-c')
+    seedCloudRel(davSubC, 'profile/darwin/a.json', '{"a":1}\n')
+    seedCloudRel(davSubC, 'profile/darwin/b.json', '{"b":2}\n')
+    writeMigrationCleanupForTest(hC, [{ rel: 'profile/darwin', kind: 'dir', lane: '', targets: ['profile/a.json', 'profile/b.json'], files: ['profile/darwin/a.json', 'profile/darwin/b.json'] }])
+    dav.faults.deleteRel = 'mig-c/profile/darwin/b.json'
+    dav.faults.deleteStatus = 403
+    const migC1 = await processMigrationCleanup(wC, hC, rC)
+    const remC1 = readMigrationCleanupQueue(hC)
+    check('issue #39 C1 部分 DELETE 403：成功项已删且出队、失败项保留原文且留在队列、不提前丢队列',
+      migC1.ok === false
+      && !existsSync(join(davSubC, 'profile', 'darwin', 'a.json'))
+      && existsSync(join(davSubC, 'profile', 'darwin', 'b.json'))
+      && remC1.length === 1 && JSON.stringify(remC1[0].files) === JSON.stringify(['profile/darwin/b.json'])
+      && !migC1.lines.some((l) => l.includes('迁移清理结论：迁移完成')),
+      JSON.stringify({ deleted: migC1.deleted, rem: remC1, errors: migC1.errors }))
+    dav.faults.deleteRel = null
+    const migC2 = await processMigrationCleanup(wC, hC, rC)
+    check('issue #39 C2 去掉故障重试：剩余文件安全删除且队列清空',
+      migC2.ok === true && !existsSync(join(davSubC, 'profile', 'darwin', 'b.json')) && readMigrationCleanupQueue(hC).length === 0)
+
+    // Case D: 非 prompt 文件内容不等价（有独有行不在共享目标中）→ 不 DELETE、保留差异
+    const hD = join(stage, 'mig-hD'), rD = join(stage, 'mig-rD'), wD = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'mig-d', syncMode: 'webdav' })
+    mkdirSync(hD, { recursive: true })
+    put(rD, 'settings/x.json', '{"shared": true}\n')
+    await uploadRepo(wD, rD)
+    const davSubD = davSub('mig-d')
+    seedCloudRel(davSubD, 'settings/darwin/x.json', '{"shared": true, "onlyHere": "UNIQUE_DIVERGENT_KEY"}\n')
+    writeMigrationCleanupForTest(hD, [{ rel: 'settings/darwin/x.json', kind: 'file', lane: '', targets: ['settings/x.json'], files: ['settings/darwin/x.json'] }])
+    dav.ops.length = 0
+    const migD = await processMigrationCleanup(wD, hD, rD)
+    check('issue #39 D 非 prompt 旧文件含目标没有的行时不删远端、保留差异可恢复',
+      migD.ok === false && migD.keptDivergent.includes('settings/darwin/x.json')
+      && !dav.ops.includes('DELETE mig-d/settings/darwin/x.json')
+      && existsSync(join(davSubD, 'settings', 'darwin', 'x.json')))
+
+    // Case E: 用户主动「删除云端副本」deletePrefixes 部分失败返回 remaining 且不丢队列，也不影响上传前删语义
+    const hE = join(stage, 'mig-hE')
+    mkdirSync(hE, { recursive: true })
+    const davSubE = davSub('mig-e')
+    seedCloudRel(davSubE, 'settings/user-a.json', 'A')
+    seedCloudRel(davSubE, 'settings/user-b.json', 'B')
+    const wE = normalizeWebdav({ webdavUrl: dav.url, webdavDir: 'mig-e', syncMode: 'webdav' })
+    dav.faults.deleteRel = 'mig-e/settings/user-b.json'
+    const delE = await deletePrefixes(wE, ['settings/user-a.json', 'settings/user-b.json'])
+    writeCloudDeletePrefixes(hE, delE.remaining)
+    const savedQE = JSON.parse(readFileSync(join(hE, 'config-sync-delete-cloud.json'), 'utf8'))
+    check('issue #39 E deleteCloud 队列部分失败只留失败前缀供重试（用户删除语义不回归）',
+      delE.deleted.includes('settings/user-a.json') && JSON.stringify(delE.remaining) === JSON.stringify(['settings/user-b.json'])
+      && JSON.stringify(savedQE.prefixes) === JSON.stringify(['settings/user-b.json'])
+      && existsSync(join(davSubE, 'settings', 'user-b.json')) && !existsSync(join(davSubE, 'settings', 'user-a.json')),
+      JSON.stringify({ deleted: delE.deleted, remaining: delE.remaining }))
+    dav.faults.deleteRel = null
+    const delE2 = await deletePrefixes(wE, savedQE.prefixes)
+    writeCloudDeletePrefixes(hE, delE2.remaining)
+    check('issue #39 E2 deleteCloud 重试成功后清空对应队列文件',
+      delE2.ok === true && !existsSync(join(hE, 'config-sync-delete-cloud.json')))
+
+    // Case F: 纯函数 verifyPromptLaneContent 在未合并时 false、合并后 true（兼容未结构化与结构化提示）
+    const shSample = 'line A\nline B'
+    const pureTrue = await verifyPromptLaneContent('line A', shSample, 'darwin')
+    const pureFalse = await verifyPromptLaneContent('line ONLY_IN_LEGACY', shSample, 'darwin')
+    check('issue #39 F verifyPromptLaneContent 包含判定准确（含则 true、缺则 false）', pureTrue === true && pureFalse === false)
   }
 } catch (e) {
   check('WebDAV 自检未抛异常', false, String((e && e.stack) || e))

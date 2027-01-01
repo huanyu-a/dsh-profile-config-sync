@@ -803,6 +803,8 @@ $PreserveProfile = ($ProfileSourceKind -eq 'none' -or $ProfileSourceKind -eq 'fo
 $foreignPlatform = ($ProfileSourceKind -eq 'foreign-lane')
 $ProfileBootWritten = $false
 $PromptStagedOnly = $false
+$script:PromptOverwrittenLabels = @()
+$script:PromptOverwrittenText = ''
 if ($contractState -eq 'ok') {
   if (($contractFamily -and $contractFamily -ne 'windows') -or ($contractOs -and ($contractOs -ne 'win32' -and $contractOs -ne 'windows'))) { $foreignPlatform = $true }
 }
@@ -964,13 +966,23 @@ if ((Test-Path -LiteralPath $patchRepo) -or (Test-Path -LiteralPath $sharedRepo)
   $sharedRaw = ''
   if (Test-Path -LiteralPath $sharedRepo) { $sharedRaw = Expand-AllTokens (Read-TextPreserveBom $sharedRepo) $appRootFwd }
   if (-not $sharedRaw.Trim()) { $sharedRaw = Get-SharedPatchText $part.Shared }
-  $merged = Join-PatchText $part.Preamble $part.Machine $sharedRaw
+  $localPatchBefore = if (Test-Path -LiteralPath $patchDst) { Read-TextPreserveBom $patchDst } else { '' }
+  $pm = Merge-MachinePatchForApply -repoPatch $machineRaw -localPatch $localPatchBefore -sharedModels $sharedRaw
+  $merged = ([string]$pm.Text) -replace "`r`n", "`n"
   if ((@(Get-MissingTokens $merged)).Count -gt 0) {
     $PatchOrLockSkipped = $true
     Warn "跳过 cordis.patch.yml 写入：展开后仍有未确认的占位符，保留本机补丁"
   } else {
     if ($merged -ne (Read-TextPreserveBom $patchDst)) { Write-TextPreserveBom $patchDst $merged }
-    Ok "已写入 cordis.patch.yml（模型段按共享区覆盖）"
+    Ok ("已写入 cordis.patch.yml（模型段按共享区覆盖；本机独有 insert 子项保留 {0} 项）" -f [int]$pm.KeptInsertCount)
+    if ([int]$pm.KeptInsertCount -gt 0) {
+      $kidShow = (@(@($pm.KeptInsertIds) | Select-Object -First 12) -join '、')
+      Ok ("已保留本机独有 insert 子项 {0} 项（按 id 判重未丢）：{1}" -f [int]$pm.KeptInsertCount, $kidShow)
+    }
+    if (@($pm.RemovedLocalIds).Count -gt 0) {
+      $ridShow = (@(@($pm.RemovedLocalIds) | Select-Object -First 20) -join '、')
+      Warn ("cordis.patch.yml 有 {0} 个本机独有非 insert 条目本次未保留（覆盖前已备份到本地 backups；如需保留请先推送再拉取）：{1}" -f @($pm.RemovedLocalIds).Count, $ridShow)
+    }
   }
 }
 foreach ($f in @('cordis.yml', 'pnpm-workspace.yaml', 'pnpm-lock.yaml')) {
@@ -1143,6 +1155,42 @@ foreach ($f in @('AGENTS.md', 'prompt-inject.md')) {
         $PromptStagedOnly = $true
         Warn ("外平台提示（prompt\{0}\AGENTS.md）已翻译并暂存到 {1}，本机手写 AGENTS.md 未覆盖；两份提示尚未合并，可在面板「提示词合并」中预览合并" -f $foreignPromptLane, $stagePrompt)
       }
+    } elseif ($f -eq 'AGENTS.md') {
+      # 平台分区共存：Mac 与 Windows 专属规则段同时保留在本机提示中，说明头与段标题指引 Agent 只遵循本平台段。
+      # 本机非空但仓库尚无的段也保留不丢；覆盖前原文件已在步骤 1 备份到 $BackupDir。
+      $dstPrompt = Join-Path $DshHome $f
+      $beforePrompt = ''
+      if (Test-Path -LiteralPath $dstPrompt) { try { $beforePrompt = Read-TextPreserveBom $dstPrompt } catch { $beforePrompt = '' } }
+      $repoPlat = Get-PromptSourcePlatform $expandedPrompt $contractOs $contractFamily 'win32'
+      $legacyPrompts = @{}
+      foreach ($ln in @('darwin', 'win32', 'linux')) {
+        $lnFile = Join-Path $RepoRoot ("prompt\" + $ln + "\AGENTS.md")
+        if (($lnFile -ne $src) -and (Test-Path -LiteralPath $lnFile)) {
+          try {
+            $lt = Expand-TokenText ([IO.File]::ReadAllText($lnFile).TrimStart([char]0xFEFF)) $promptRoots
+            if ($lt.Trim()) { $legacyPrompts[$ln] = $lt }
+          } catch { }
+        }
+      }
+      $mergedPrompt = Merge-PromptForApply -repoText $expandedPrompt -localText $beforePrompt -localPlatform 'win32' -repoPlatform $repoPlat -legacyPrompts $legacyPrompts
+      $overKeys = (Get-PromptOverwrittenSections -repoText $expandedPrompt -localText $beforePrompt -localPlatform 'win32' -repoPlatform $repoPlat -legacyPrompts $legacyPrompts).Items
+      $mergedMissing = @(Get-MissingTokens $mergedPrompt)
+      if ($mergedMissing.Count -gt 0) {
+        Warn ("跳过 AGENTS.md：合并后仍需先确认路径 " + ($mergedMissing -join '、') + "（本机原文件未改动）")
+      } elseif ($beforePrompt -eq $mergedPrompt) {
+        Say "  =  AGENTS.md（平台分区提示一致，未重复写入）"
+      } else {
+        Write-TextPreserveBom $dstPrompt $mergedPrompt
+        Ok "已写入 AGENTS.md（macOS 与 Windows 专属规则分区共存：Agent 按当前系统只遵循对应段落，覆盖前已备份）"
+        $overLabels = New-Object System.Collections.Generic.List[string]
+        foreach ($kSec in $overKeys) { $overLabels.Add((Get-PromptSectionShortLabel $kSec)) }
+        if ($overLabels.Count -gt 0) {
+          $script:PromptOverwrittenLabels = $overLabels.ToArray()
+          $bkP = Join-Path $BackupDir 'AGENTS.md'
+          $script:PromptOverwrittenText = ("本机 AGENTS.md 的 " + ($overLabels.ToArray() -join '、') + " 含与云端不同的未同步改动，本次已被云端版本替换（原文件已备份到 " + $bkP + "；如需保留本机改动请先「推送」再拉取或使用面板合并）")
+          Warn $script:PromptOverwrittenText
+        }
+      }
     } else {
       $dstPrompt = Join-Path $DshHome $f
       $beforePrompt = ''
@@ -1285,6 +1333,9 @@ if ($pendingItems.Count -gt 0) {
 }
 # 覆盖报告：本机这些文件在本次拉取里被仓库版本整份盖掉了（备份路径一并写进去，方便回退）
 $overwriteReport = Join-Path $DshHome 'config-sync-overwrite.json'
+if ($script:PromptOverwrittenLabels -and @($script:PromptOverwrittenLabels).Count -gt 0) {
+  [void]$overwriteItems.Add([pscustomobject][ordered]@{ repo = 'prompt\AGENTS.md'; src = (Join-Path $DshHome 'AGENTS.md'); label = ('AGENTS.md（本机未同步段被云端替换：' + ($script:PromptOverwrittenLabels -join '、') + '）'); backup = (Join-Path $BackupDir 'AGENTS.md') })
+}
 if ($overwriteItems.Count -gt 0) {
   $ovObj = [ordered]@{
     at    = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -1825,6 +1876,8 @@ $applySummary = [ordered]@{
   profileBootWritten = [bool]$ProfileBootWritten
   profileSourceKind = $ProfileSourceKind
   promptStagedOnly = [bool]$PromptStagedOnly
+  promptOverwritten = @($script:PromptOverwrittenLabels)
+  promptNote = [string]$script:PromptOverwrittenText
   backupDir = $BackupDir
   at = (Get-Date).ToString('o')
 }

@@ -26,7 +26,7 @@ export const EXTRA_DEFAULT_EXCLUDE = [
   '*.db', '*.db-*', '*.db3', '*.sqlite', '*.sqlite3', '*.sqlite-*', '*.db-shm', '*.db-wal',
   '*.node', '*.exe', '*.dll', '*.asar', '*.pak', '*.bin', '*.iso', '*.img',
   '*.zip', '*.7z', '*.rar', '*.tar', '*.gz', '*.tgz', '*.mp4', '*.mkv', '*.avi',
-  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp',
+  '*.log', '*.log.*', '*.tmp', '*.bak', '*.bak-*', '*.old', '*.orig', '*.swp', '*.lock',
   '*.env', '.env*', 'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json', 'dsh-ssh-master.key',
   'api-key', '*.pem', '*.key', '*.p12', '*.pfx', '*.crt',
   '*cache*', '*token*', '*secret*', '*credential*', '*password*', '*vault*',
@@ -49,7 +49,7 @@ export const EXTRA_MANDATORY_SKIP_DIRS = ['browser-profiles']
 export const EXTRA_MANDATORY_EXCLUDES = [
   'browser-profiles', 'User Data', 'Login Data', 'Cookies', 'Web Data', 'Local State',
   '*.db-shm', '*.db-wal', '*.db-journal', '*.sqlite-shm', '*.sqlite-wal', '*.sqlite-journal',
-  '*-shm', '*-wal', '*-journal',
+  '*-shm', '*-wal', '*-journal', '*.lock', // 运行期 .lock 锁文件（进程独占、换机无意义），强制排除
 ]
 
 export function extraConfigPath(dshHome) { return join(dshHome, EXTRA_CONFIG_NAME) }
@@ -169,7 +169,7 @@ function readdirSync2(dir) { return readdirSyncImpl(dir, { withFileTypes: true }
 export const PRIVATE_FILE_NAMES = [
   'config-sync-gh.json', 'config-sync-feedback-outbox.json', 'dsh-config-sync.json',
   'config-sync-state.json', 'config-sync-roots.json', 'config-sync-scope.json',
-  'config-sync-delete-cloud.json', 'config-sync-extra.json', 'sync-notices.json',
+  'config-sync-delete-cloud.json', 'config-sync-migration-cleanup.json', 'config-sync-extra.json', 'sync-notices.json',
   '.credentials.yaml', '.env', 'dsh-ssh-master.key',
 ]
 
@@ -193,7 +193,7 @@ const PEM_HEAD_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|PuTTY-User-Key-F
  * `runtime/extra-rules.mjs`、`tools/selftest.mjs` 全被判成凭据文件跳过 —— 打出来的 zip 缺关键文件，
  * 对方机器解出来是个装不上的插件。真实令牌（GitHub 前缀）和私钥头仍然一律拦，那道门不看扩展名。
  */
-const CODE_EXTS = new Set([
+export const CODE_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.vue', '.svelte', '.css', '.scss', '.less',
   '.html', '.md', '.ps1', '.psm1', '.sh', '.bash', '.zsh', '.py', '.rb', '.go', '.rs', '.java',
   '.c', '.h', '.cpp', '.bat', '.cmd', '.sql', '.proto',

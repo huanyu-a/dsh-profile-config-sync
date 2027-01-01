@@ -316,6 +316,15 @@ try {
     `showWebdav@${iWd} showGit@${iGit}`)
 }
 
+// issue #37（#35 复检）：prompt-commit 前端必须回传预览的 repoWriteHash，且说明写回共享根
+{
+  check('prompt-commit 前端提交带 repoWriteHash（与本机/来源哈希一起做防过期校验）',
+    source.includes('localHash: preview.localHash') && source.includes('cloudHash: preview.cloudHash')
+    && source.includes('repoWriteHash: preview.repoWriteHash'))
+  check('prompt-commit 前端说明写回共享根 prompt/AGENTS.md、不改写平台分区文件',
+    source.includes('同时更新本机仓库工作区的共享根提示词 prompt/AGENTS.md'))
+}
+
 console.log('')
 console.log(failures === 0 ? '结论：全部通过（真实 UI 仍需重启后目视确认）' : `结论：${failures} 项失败`)
 process.exit(failures === 0 ? 0 : 1)
